@@ -155,7 +155,7 @@
 - `make_7014_ota.py` — 7014 OTA 包生成/校验（`7014-ota`、`check-7014-ota` 调用）。
 - `make_616cl_ota.py` — 616CL 联网 OTA 包生成（`616cl-ota` 调用）。
 - `check_ptable.py` / `flash_616cl_post.py` — 616CL 分区表回读与烧录后校验。
-- `check_flash_budget.py` — Flash 预算检查。
+- `check_flash_budget.py` — Flash 预算检查（BL616CL / BL602，BL602 按避开分区重叠的实际安全上限检查）。
 - `at_test.py` / `axk_7014_workflow.py` / `gen_webprov_page.py` /
   `mcp_mcu_daemon.py` / `mcp_mcu_sim.py` — 调试与辅助脚本。
 

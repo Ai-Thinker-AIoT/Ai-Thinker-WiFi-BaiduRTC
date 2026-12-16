@@ -14,7 +14,7 @@
 #ifndef AXK_RTC_CFG_H
 #define AXK_RTC_CFG_H
 
-#define FW_VERSION "1.2"
+#define FW_VERSION "1.3"
 #define HW_VERSION "BL616CL_BD_V1.0"
 
 /* 开机横幅 board 行显示的产品标识 */

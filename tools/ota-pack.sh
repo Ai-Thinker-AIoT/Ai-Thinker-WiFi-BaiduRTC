@@ -110,6 +110,8 @@ gen_images() {
         echo "❌ 镜像未更新（旧于 $FW_BIN），flash 工具未重新生成"
         exit 1
     fi
+    python3 "$REPO_ROOT/tools/check_flash_budget.py" --chip "$CHIP" \
+        --bin "$BUILD_OUT" --ota "$FW_OTA_BIN"
 }
 
 # ---------- Step 1: Release 构建 + 整包镜像 ----------

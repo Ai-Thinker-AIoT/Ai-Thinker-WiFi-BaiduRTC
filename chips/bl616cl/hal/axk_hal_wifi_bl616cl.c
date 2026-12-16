@@ -593,9 +593,7 @@ bool axk_hal_wifi_sta_is_connected(void)
         return false;
     }
 #if defined(CONFIG_WL80211)
-    /* WL80211 在断开/延迟连接事件窗口里可能保留 link_up=1，但
-     * last_connect_params 已为空；此时任何 SSID/BSSID/口令 getter 都会
-     * assert。没有连接参数就不算可用连接，交上层按断开处理。 */
+    /* 防御性判空：没有连接参数就不算可用连接，交上层按断开处理。 */
     if (wl80211_glb.last_connect_params == NULL) {
         return false;
     }
@@ -761,8 +759,7 @@ int axk_hal_wifi_get_ssid(char *ssid, size_t len)
 
     memset(cur, 0, sizeof(cur));
 #if defined(CONFIG_WL80211)
-    /* 防二次拦截：即使 is_connected 因其他路径放宽，也不让 SDK getter
-     * 在 last_connect_params 为空时走到 assert。 */
+    /* 防御性判空：连接参数为空时按读取失败处理，不进入连接信息查询。 */
     if (wl80211_glb.last_connect_params == NULL) {
         return -4;
     }
@@ -893,7 +890,7 @@ int axk_hal_wifi_get_connect_result(const char *ssid,
 
     memset(&info, 0, sizeof(info));
 #if defined(CONFIG_WL80211)
-    /* 同上：is_connected 已判过，这里再挡一次，避免 SDK 状态竞态直接 assert */
+    /* 防御性判空：避免状态异常时读取连接信息。 */
     if (wl80211_glb.last_connect_params == NULL) {
         return -1;
     }
