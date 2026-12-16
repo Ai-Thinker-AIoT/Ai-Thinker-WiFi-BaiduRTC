@@ -11,7 +11,7 @@
 
 **面向安信可 AI-WB2系列 与 AI-M64系列 模组的百度 RTC 语音固件**
 
-[![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE) [![Release](https://img.shields.io/badge/release-v1.2.0-blue?style=for-the-badge)](https://github.com/Ai-Thinker-AIoT/Ai-Thinker-BaiduRTC/releases) [![Docs](https://img.shields.io/badge/docs-development--setup-informational?style=for-the-badge)](docs/development-setup.zh.md)
+[![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE) [![Release](https://img.shields.io/badge/release-v1.3-blue?style=for-the-badge)](https://github.com/Ai-Thinker-AIoT/Ai-Thinker-BaiduRTC/releases) [![Docs](https://img.shields.io/badge/docs-development--setup-informational?style=for-the-badge)](docs/development-setup.zh.md)
 
 [快速开始](#快速开始) · [架构](#架构) · [支持模组](#支持模组) · [开发文档](docs/development-setup.zh.md) · [贡献指南](CONTRIBUTING.md) · [English](README.md)
 

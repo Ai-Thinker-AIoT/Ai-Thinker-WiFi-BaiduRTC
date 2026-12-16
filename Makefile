@@ -33,6 +33,8 @@ check:
 	python3 tools/check_public_comments.py --strict
 	$(MAKE) CHIP=bl602
 	$(MAKE) CHIP=bl616cl
+	python3 tools/check_flash_budget.py --chip bl602
+	python3 tools/check_flash_budget.py --chip bl616cl
 	tools/check-arch.sh
 	cd core/tests && $(MAKE) run
 	tools/ram-budget.sh --strict

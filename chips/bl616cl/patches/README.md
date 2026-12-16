@@ -28,11 +28,15 @@ vendor/bouffalo_sdk/tools/cmake/bin/cmake -P chips/bl616cl/apply-patches.cmake
 | `0002-dhcpd-dns-server.patch` | `components/net/lwip/lwip/src/apps/dhcpd/dhcp_server_raw.c` | ① `DHCPD_MAX_DNS_SERVER_NUM` 由 `0` 改为 `1`；② 去掉 `DHCP_DNS_SERVER_IP` 的 `"0.0.0.0"` 兜底定义；③ `dhcp_server_op_dns_server()` 的空闲槽位判定由下标真假改为 `< 0`／`>= 0` | ① 槽位数为 0 时 `dnsserver[]` 是零长数组、打包循环一次都不执行，`dhcpd_add_dns_server()` 永远写不进去；② 原兜底使 `#ifdef DHCP_DNS_SERVER_IP` 恒为真，打包时无条件走"外部配置了固定 DNS"分支并下发硬编码的 `0.0.0.0`，"未配置则用网关地址"分支成为死代码——终端只拿到 `0.0.0.0`，无法解析探测域名、强制门户不弹窗；③ 下标 0 会被判为假，同一缺陷。**v2.3.35 未修此处**（该文件仅改了 `dhcpd_start()` 里一行调试打印格式），升级后本补丁仍需保留 |
 | `0006-sdk-vprintf-gating.patch` | `components/libc/vprintf.c` | `vprintf()` 增加同一调试开关门控，输出转交着色函数 | `wl80211_printf`、`btblecontroller_printf` 等经 `vprintf` 输出的 Wi-Fi/BLE 驱动日志在 `log-enable 0` 下静默；`log-enable 1` 时按关键字着色；协议通道改由 `printf_at` 直接调用 `console_vsnprintf`，不受影响 |
 | `0007-coredump-wdt-feed.patch` | `components/utils/coredump/coredump.c` | 增加弱符号 `coredump_wdt_feed()`，每打印 1 KB 调用一次 | 115200 波特率下完整 coredump 约 46 秒，默认 5 秒看门狗会在打印完成前复位，崩溃任务栈与回溯丢失；应用层 `core/port/bl616cl/axk_pal_wdt.c` 提供强符号喂狗 |
-| `0008-wl80211-getter-null-params.patch` | `components/wireless/wl80211/include/wl80211.h`、`components/wireless/wl80211/wifi_mgmr.c` | 四个 STA getter 的 `assert(last_connect_params != NULL)` 改为返回 `-1`；速率配置在指针为空时跳过 STA 分支 | WL80211 在断开/延迟 `STA_CONNECTED` 事件窗口里可能出现 `link_up=1` 但 `last_connect_params=NULL`；原实现直接 assert 导致整机复位。改为返回错误码后，调用方可按“未连接”处理 |
 
 说明：v2.3.40 起 SDK 的 `pvPortMalloc()` 已改为 `kmalloc_prefer()`
 （OCRAM→WRAM→PSRAM 依次回退），原 `0004-freertos-heap-any-fallback.patch`
 的目的由上游实现覆盖，升级 SDK 时移除。
+
+说明：v2.3.41 起 SDK 的 WL80211 连接状态判断会同时检查
+`associated` 与 `last_connect_params`，四个 STA getter 在连接参数缺失时
+返回错误码，原 `0008-wl80211-getter-null-params.patch` 的目的由上游实现
+覆盖，升级 SDK 时移除。
 
 说明：补丁落在多芯片共用 SDK 中，按芯片无差别生效；调试开关语义本身与芯片无关，
 故保持共用。开关变量 `printf_enble` 由应用层定义（控制台 `log-enable` 命令读写），
