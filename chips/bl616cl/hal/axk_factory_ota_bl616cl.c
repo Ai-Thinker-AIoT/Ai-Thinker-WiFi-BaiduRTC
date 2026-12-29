@@ -6,8 +6,9 @@
  * @version   1.0.0
  *
  * 实现 app/hal/api/axk_hal_factory_ota.h 契约，内部复用联网 OTA 的
- * HTTP 会话与校验链路（axk_http_ota.h）。下载长度暂存在本层，供同一次
- * 启动内的 commit 使用；跨重启不保留。
+ * HTTP 会话与校验链路（axk_http_ota.h）。下载阶段严格校验镜像为
+ * BFNP/FCFG 格式，提交阶段由 axk_http_ota_commit 回读分区表确认切槽。
+ * 下载长度暂存在本层，供同一次启动内的 commit 使用；跨重启不保留。
  */
 
 #include <stdint.h>

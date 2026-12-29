@@ -18,6 +18,9 @@
  * 约束：
  * - 只写 FW 分区的非活动槽，不碰 media，也不改写正在运行的槽；
  * - 平台响应必须带 Content-Length 且状态码为 200，分块传输不支持；
+ * - 写入前必须确认镜像本体以 BFNP/FCFG 开头；平台或工具重复套 169 字节
+ *   包头时拒绝下载，避免切槽后 boot2 无法启动；
+ * - 切槽后从 Flash 回读分区表，确认活动槽翻转且条目长度与固件一致；
  * - 任务栈、缓冲与超时取自 core/api/axk_config.h，本文件不定义资源类常量。
  */
 
@@ -58,6 +61,12 @@
 #define AXK_OTA_HTTP_HEAD_LEN       169
 #define AXK_OTA_HTTP_HEAD_MD5_OFF   9
 #define AXK_OTA_HTTP_MD5_LEN        16
+
+/* BFNP 镜像头前 12 字节：boot magic 4 B + 版本 4 B + Flash 配置 magic "FCFG" 4 B */
+#define AXK_OTA_HTTP_IMAGE_MAGIC_LEN       12
+#define AXK_OTA_HTTP_IMAGE_FLASH_MAGIC_OFF 8
+/* boot2 固件头按 4 KB 预留，小于该长度的镜像不可能是完整应用 */
+#define AXK_OTA_HTTP_IMAGE_MIN_LEN         4096
 
 /* Flash 扇区：擦除与写入按 4 KB 对齐 */
 #define AXK_OTA_HTTP_SECTOR_SIZE    4096
@@ -408,7 +417,7 @@ typedef struct {
     int                 body_len;    /* Content-Length */
     uint32_t            fw_len;      /* 固件本体长度 */
     uint8_t             expect_md5[AXK_OTA_HTTP_MD5_LEN];
-    uint8_t             pushback[4]; /* 已读出的包体首部，供格式判定后回放 */
+    uint8_t             pushback[AXK_OTA_HTTP_IMAGE_MAGIC_LEN]; /* 已读出的镜像头，校验后回放 */
     int                 pushback_len;
     bflb_mtd_handle_t   mtd;         /* FW 备份槽句柄；NULL 表示未打开 */
     bflb_mtd_info_t     mtd_info;    /* 备份槽偏移与容量 */
@@ -469,6 +478,49 @@ static int axk_ota_http_session_read(axk_ota_http_session_t *s,
 }
 
 /**
+ * @brief  校验 FW 镜像头是否为可启动的 BFNP 应用镜像。
+ *
+ * 平台返回 169 字节包头后，镜像本体必须以 BFNP 开头且紧跟 FCFG。
+ * 若上传的是已经包过 169 字节头的固件，平台再包一层后会剥出一层
+ * 工具头（如 V1.0/UNKN），这里直接拒绝，避免切槽后 boot2 无法启动。
+ */
+static bool axk_ota_http_image_head_valid(const uint8_t *head, int len,
+                                          uint32_t fw_len)
+{
+    if (fw_len < AXK_OTA_HTTP_IMAGE_MIN_LEN ||
+        len < AXK_OTA_HTTP_IMAGE_MAGIC_LEN) {
+        printf("[OTA-HTTP] image too small: %u bytes\r\n", fw_len);
+        return false;
+    }
+    if (memcmp(head, "BFNP", 4) != 0 ||
+        memcmp(head + AXK_OTA_HTTP_IMAGE_FLASH_MAGIC_OFF, "FCFG", 4) != 0) {
+        printf("[OTA-HTTP] invalid firmware head: "
+               "%02X %02X %02X %02X ... %02X %02X %02X %02X\r\n",
+               head[0], head[1], head[2], head[3],
+               head[AXK_OTA_HTTP_IMAGE_FLASH_MAGIC_OFF],
+               head[AXK_OTA_HTTP_IMAGE_FLASH_MAGIC_OFF + 1],
+               head[AXK_OTA_HTTP_IMAGE_FLASH_MAGIC_OFF + 2],
+               head[AXK_OTA_HTTP_IMAGE_FLASH_MAGIC_OFF + 3]);
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief  读取镜像头暂存到回放区，供下载时从镜像开头重新消费。
+ */
+static int axk_ota_http_session_peek_image(axk_ota_http_session_t *s,
+                                           uint8_t *head, int len)
+{
+    if (axk_ota_http_stream_read(s->fd, head, len) != 0) {
+        return -1;
+    }
+    memcpy(s->pushback, head, (size_t)len);
+    s->pushback_len = len;
+    return 0;
+}
+
+/**
  * @brief  建立连接、请求平台并解析响应，打开 FW 备份槽。
  *
  * @param[in,out] s    会话（由 reset 初始化）
@@ -476,12 +528,13 @@ static int axk_ota_http_session_read(axk_ota_http_session_t *s,
  * @return AXK_HTTP_OTA_OK 成功；负值错误码
  *
  * 包体格式按首 4 字节自动判定：BFNP 为完整 .bin.ota（MD5 取响应头 ETag），
- * 否则按 169 字节包头 + 镜像解析。工具处理过的包与原始包都能下载。
+ * 否则按 169 字节包头 + 镜像解析。剥离包头后必须仍是合法 BFNP 镜像。
  */
 static int axk_ota_http_session_open(axk_ota_http_session_t *s,
                                      const char *path)
 {
     uint8_t head[AXK_OTA_HTTP_HEAD_LEN];
+    uint8_t image_head[AXK_OTA_HTTP_IMAGE_MAGIC_LEN];
     char etag[40];
     char req[320];
     int req_len;
@@ -531,11 +584,30 @@ static int axk_ota_http_session_open(axk_ota_http_session_t *s,
 
         if (raw) {
             s->fw_len = (uint32_t)s->body_len;
+            if (s->fw_len < AXK_OTA_HTTP_IMAGE_MIN_LEN) {
+                printf("[OTA-HTTP] image too small: %u bytes\r\n", s->fw_len);
+                return AXK_HTTP_OTA_ERR_BAD_PACKAGE;
+            }
             if (etag[0] == '\0' ||
                 axk_ota_http_hex_to_bin((const uint8_t *)etag,
                                         s->expect_md5,
                                         (int)sizeof(s->expect_md5)) != 0) {
                 printf("[OTA-HTTP] raw image md5 missing in ETag\r\n");
+                return AXK_HTTP_OTA_ERR_BAD_PACKAGE;
+            }
+            memcpy(image_head, magic, 4);
+            if (axk_ota_http_stream_read(
+                    s->fd, image_head + 4,
+                    AXK_OTA_HTTP_IMAGE_MAGIC_LEN - 4) != 0) {
+                printf("[OTA-HTTP] read image head failed\r\n");
+                return AXK_HTTP_OTA_ERR_NET;
+            }
+            memcpy(s->pushback, image_head,
+                   AXK_OTA_HTTP_IMAGE_MAGIC_LEN);
+            s->pushback_len = AXK_OTA_HTTP_IMAGE_MAGIC_LEN;
+            if (!axk_ota_http_image_head_valid(image_head,
+                                               AXK_OTA_HTTP_IMAGE_MAGIC_LEN,
+                                               s->fw_len)) {
                 return AXK_HTTP_OTA_ERR_BAD_PACKAGE;
             }
             printf("[OTA-HTTP] raw image %u bytes md5=%.32s\r\n",
@@ -562,10 +634,26 @@ static int axk_ota_http_session_open(axk_ota_http_session_t *s,
             printf("[OTA-HTTP] pack head ver=%.5s chip=%.4s fw=%u\r\n",
                    (const char *)head, (const char *)head + 5, s->fw_len);
 
+            if (s->fw_len < AXK_OTA_HTTP_IMAGE_MIN_LEN) {
+                printf("[OTA-HTTP] image too small: %u bytes\r\n", s->fw_len);
+                return AXK_HTTP_OTA_ERR_BAD_PACKAGE;
+            }
+
             if (axk_ota_http_hex_to_bin(head + AXK_OTA_HTTP_HEAD_MD5_OFF,
                                         s->expect_md5,
                                         (int)sizeof(s->expect_md5)) != 0) {
                 printf("[OTA-HTTP] invalid md5 field\r\n");
+                return AXK_HTTP_OTA_ERR_BAD_PACKAGE;
+            }
+
+            if (axk_ota_http_session_peek_image(
+                    s, image_head, AXK_OTA_HTTP_IMAGE_MAGIC_LEN) != 0) {
+                printf("[OTA-HTTP] read image head failed\r\n");
+                return AXK_HTTP_OTA_ERR_NET;
+            }
+            if (!axk_ota_http_image_head_valid(image_head,
+                                              AXK_OTA_HTTP_IMAGE_MAGIC_LEN,
+                                              s->fw_len)) {
                 return AXK_HTTP_OTA_ERR_BAD_PACKAGE;
             }
         }
@@ -741,14 +829,23 @@ static int axk_ota_http_fetch(const char *path,
 }
 
 /**
- * @brief  把已校验的 FW 备份槽切换为启动槽。
+ * @brief  把已校验的 FW 备份槽切换为启动槽，并回读分区表确认结果。
  */
 int axk_http_ota_commit(uint32_t fw_len)
 {
     bflb_partition_config_t entry;
+    pt_table_stuff_config tables[2];
+    pt_table_entry_config fw;
+    pt_table_id_type active_table;
+    uint8_t old_active;
 
     if (bflb_boot2_get_active_entries(BOOT2_PARTITION_TYPE_FW, &entry) != 0) {
         printf("[OTA-HTTP] read FW entry failed\r\n");
+        return AXK_HTTP_OTA_ERR_FLASH;
+    }
+    old_active = entry.activeIndex;
+    if (old_active > 1) {
+        printf("[OTA-HTTP] invalid active slot %u\r\n", old_active);
         return AXK_HTTP_OTA_ERR_FLASH;
     }
     entry.len = fw_len;
@@ -758,6 +855,29 @@ int axk_http_ota_commit(uint32_t fw_len)
         printf("[OTA-HTTP] update ptable failed\r\n");
         return AXK_HTTP_OTA_ERR_FLASH;
     }
+
+    /* 启动时 SDK 的 RAM 分区表不会随 update 刷新，必须从 Flash 重新读取，
+     * 确认活动槽确实翻到备份槽且固件长度已写入。 */
+    active_table = pt_table_get_active_partition_need_lock(tables);
+    if (active_table == PT_TABLE_ID_INVALID ||
+        pt_table_get_active_entries_by_id(&tables[active_table],
+                                          PT_ENTRY_FW_CPU0, &fw) !=
+            PT_ERROR_SUCCESS) {
+        printf("[OTA-HTTP] readback ptable failed\r\n");
+        return AXK_HTTP_OTA_ERR_FLASH;
+    }
+    if (fw.active_index != (uint8_t)(!old_active)) {
+        printf("[OTA-HTTP] ptable slot not flipped: %u -> %u\r\n",
+               old_active, fw.active_index);
+        return AXK_HTTP_OTA_ERR_FLASH;
+    }
+    if (fw.len != fw_len) {
+        printf("[OTA-HTTP] ptable len mismatch: %u != %u\r\n",
+               fw.len, fw_len);
+        return AXK_HTTP_OTA_ERR_FLASH;
+    }
+    printf("[OTA-HTTP] ptable slot %u -> %u len=%u\r\n",
+           old_active, fw.active_index, fw.len);
     return AXK_HTTP_OTA_OK;
 }
 
@@ -804,6 +924,23 @@ int axk_http_ota_fetch_factory(uint32_t *fw_len)
 }
 
 /**
+ * @brief  等升级提示音播完再开始写 Flash。
+ *
+ * Flash 擦写期间会关中断阻塞播放任务，恢复后播放任务补发积压帧会冲满
+ * 语音模组接收缓冲，造成音频卡顿与 crc error；因此先让 22 号播完。
+ */
+static void axk_ota_http_wait_prompt_done(void)
+{
+    TickType_t start = xTaskGetTickCount();
+
+    while (axk_audio_is_playing() &&
+           (xTaskGetTickCount() - start) <
+               pdMS_TO_TICKS(AXK_OTA_HTTP_PROMPT_WAIT_MS)) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+/**
  * @brief  正常联网 OTA 进入下载前的业务让位与提示。
  */
 static void axk_ota_http_begin_update(void *ctx)
@@ -817,7 +954,7 @@ static void axk_ota_http_begin_update(void *ctx)
     ota_running = true;
     axk_ota_http_publish(AXK_OTA_HTTP_STATUS_UPDATING);
     axk_audio_set_sys_voic_index(AXK_OTA_HTTP_VOICE_UPDATING);
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    axk_ota_http_wait_prompt_done();
 }
 
 /**

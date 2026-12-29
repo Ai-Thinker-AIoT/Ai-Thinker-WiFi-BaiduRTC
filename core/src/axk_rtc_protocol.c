@@ -111,6 +111,12 @@ axk_rtc_msg_type_t axk_protocol_parse_text(const char *payload, size_t len,
             msg->event = AXK_EVT_MEDIA_GENERATE;
         } else if (starts_with(payload, len, AXK_RTC_EVT_INT_WORD_HIT)) {
             msg->event = AXK_EVT_INT_WORD_HIT;
+        } else if (starts_with(payload, len, AXK_RTC_EVT_VOICE_INTERRUPT)) {
+            msg->event = AXK_EVT_INTERRUPT;
+        } else if (starts_with(payload, len, AXK_RTC_EVT_INTERRUPT)) {
+            msg->event = AXK_EVT_INTERRUPT;
+        } else if (starts_with(payload, len, AXK_RTC_EVT_LEAVING)) {
+            msg->event = AXK_EVT_LEAVING;
         }
         return AXK_RTC_MSG_EVENT;
     }
@@ -138,6 +144,25 @@ axk_rtc_msg_type_t axk_protocol_parse_text(const char *payload, size_t len,
         return AXK_RTC_MSG_QUESTION;
     }
 
+    /* LLM 回答终稿 [AE]:：正文后可能附 |||session_id... 扩展字段 */
+    if (starts_with(payload, len, AXK_RTC_PREFIX_ANSWER_END)) {
+        size_t i;
+
+        msg->type = AXK_RTC_MSG_ANSWER;
+        msg->ans_type = AXK_ANSWER_END;
+        msg->is_final = true;
+        extract_body(payload, len, AXK_RTC_PREFIX_ANSWER_END,
+                     &msg->text, &msg->text_len);
+        for (i = 0; i + 2 < msg->text_len; i++) {
+            if (msg->text[i] == '|' && msg->text[i + 1] == '|' &&
+                msg->text[i + 2] == '|') {
+                msg->text_len = i;
+                break;
+            }
+        }
+        return AXK_RTC_MSG_ANSWER;
+    }
+
     /* LLM 回答 [A]: */
     if (starts_with(payload, len, AXK_RTC_PREFIX_ANSWER)) {
         msg->type = AXK_RTC_MSG_ANSWER;
@@ -155,6 +180,15 @@ axk_rtc_msg_type_t axk_protocol_parse_text(const char *payload, size_t len,
             extract_body(payload, len, AXK_RTC_PREFIX_ANSWER, &msg->text, &msg->text_len);
         }
         return AXK_RTC_MSG_ANSWER;
+    }
+
+    /* 本轮结束 DONE */
+    if (starts_with(payload, len, AXK_RTC_CMD_DONE)) {
+        msg->type = AXK_RTC_MSG_DONE;
+        msg->is_final = true;
+        extract_body(payload, len, AXK_RTC_CMD_DONE,
+                     &msg->text, &msg->text_len);
+        return AXK_RTC_MSG_DONE;
     }
 
     return AXK_RTC_MSG_UNKNOWN;
@@ -272,6 +306,27 @@ static const char *s_axk_cfg_json =
     "\"extraGain\":0"
     "}}}";
 
+#if AXK_USE_METHOD_2 && AXK_VOIC_PACKED
+/* 在基础 cfg JSON 末尾追加在线 TTS 音色字段；vcn 为空时保持原 cfg。 */
+static int axk_protocol_build_cfg_json(const axk_rtc_config_t *cfg,
+                                       char *out, size_t out_size)
+{
+    if (cfg->tts_vcn[0] == '\0') {
+        int n = snprintf(out, out_size, "%s", s_axk_cfg_json);
+        return (n < 0 || (size_t)n >= out_size) ? -1 : n;
+    }
+    size_t base_len = strlen(s_axk_cfg_json);
+    if (base_len < 2 || s_axk_cfg_json[base_len - 1] != '}') {
+        return -1;
+    }
+    int n = snprintf(out, out_size,
+                     "%.*s,\"tts\":\"DEFAULT\","
+                     "\"tts_url\":\"DEFAULT{\\\"vcn\\\":\\\"%s\\\"}\"}",
+                     (int)(base_len - 1), s_axk_cfg_json, cfg->tts_vcn);
+    return (n < 0 || (size_t)n >= out_size) ? -1 : n;
+}
+#endif
+
 // 构造带查询参数的 WebSocket 连接 URL。
 int axk_protocol_build_url(const axk_rtc_config_t *cfg, char *url_out, size_t url_size) {
     /* 使用 ws://（非 wss://）：资源受限目标的堆内存无法同时支撑 mbedTLS SSL
@@ -284,7 +339,16 @@ int axk_protocol_build_url(const axk_rtc_config_t *cfg, char *url_out, size_t ur
 
     /* 对 cfg 参数做 URL 编码：原始 JSON 中的冒号会被 URI 解析器误判为 host:port 分隔符 */
     char cfg_encoded[1500];
+#if AXK_VOIC_PACKED
+    static char s_cfg_raw[512];
+    if (axk_protocol_build_cfg_json(cfg, s_cfg_raw, sizeof(s_cfg_raw)) < 0) {
+        printf("[BAIDU-RTC] ERROR: cfg build failed\r\n");
+        return -1;
+    }
+    int enc_len = url_encode(s_cfg_raw, cfg_encoded, sizeof(cfg_encoded));
+#else
     int enc_len = url_encode(s_axk_cfg_json, cfg_encoded, sizeof(cfg_encoded));
+#endif
     if (enc_len < 0) {
         printf("[BAIDU-RTC] ERROR: cfg URL encode failed\r\n");
         return -1;

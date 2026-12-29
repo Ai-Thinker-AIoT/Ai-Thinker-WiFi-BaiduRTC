@@ -54,6 +54,12 @@
  * PCM 并按 320 样本（10ms）一块处理；有效取值在器件层与协议常量中给出，
  * 本节不设可调项。下行 PCM 缓冲容量见"资源与策略默认值"段落的 AXK_RING_BUF_SIZE。 */
 
+/* 本地系统语音存储格式：0=固定 40 字节槽（10 kbps 包尾部补零），
+ * 1=变长帧（每帧 1 字节长度 + Opus 包）。目标芯片在资源档案中覆写。 */
+#ifndef AXK_VOIC_PACKED
+#define AXK_VOIC_PACKED             0
+#endif
+
 // ============ WebSocket 配置 ============
 /* 连接建立阶段的等待上限见"资源与策略默认值"段落的 AXK_WS_HANDSHAKE_TIMEOUT_MS；
  * 套接字读超时在连接建立时设定，不在本文件配置。 */
@@ -82,6 +88,10 @@
  * 仍在 2s 目标内。 */
 #ifndef AXK_PREBUF_START
 #define AXK_PREBUF_START        25  /* 250ms：起播水位 */
+#endif
+/* 音乐段专用起播水位；默认与 TTS 相同，BL616CL 芯片档案可单独加大。 */
+#ifndef AXK_MUSIC_PREBUF_START
+#define AXK_MUSIC_PREBUF_START  AXK_PREBUF_START
 #endif
 #ifndef AXK_PREBUF_REFILL_1
 #define AXK_PREBUF_REFILL_1     25  /* 250ms：出现一次停顿后 */
@@ -132,6 +142,12 @@
 /* 音量步进（百分比）：每次上/下调（云端音量指令或按键）的幅度 */
 #ifndef AXK_VOLUME_STEP_PCT
 #define AXK_VOLUME_STEP_PCT     10
+#endif
+
+/* 云端 Function Call 绝对设置音量的下限（百分比）：防止“音量设成 1”
+ * 把设备调到听不见；相对增减不走此下限。 */
+#ifndef AXK_FC_VOLUME_SET_MIN_PCT
+#define AXK_FC_VOLUME_SET_MIN_PCT 10
 #endif
 
 /* 离线/在线统一命令：动作队列深度与跨来源去重窗口（毫秒） */
@@ -406,6 +422,9 @@
 #ifndef AXK_OTA_HTTP_PROV_WAIT_MS
 #define AXK_OTA_HTTP_PROV_WAIT_MS       30000   /* 等待网页配网收尾上限，避免抢套接字/内存 */
 #endif
+#ifndef AXK_OTA_HTTP_PROMPT_WAIT_MS
+#define AXK_OTA_HTTP_PROMPT_WAIT_MS     5000    /* 下载前等待升级提示音播完上限 */
+#endif
 /* 联网 OTA 查询冷却：同一窗口内重复 GOT_IP/重连不再查平台，避免每次配网
  * 都串一次 HTTP 查询。10 分钟兼顾 OTA 发现延迟与建连速度。 */
 #ifndef AXK_OTA_CHECK_COOLDOWN_MS
@@ -494,6 +513,37 @@
 #define AXK_PROMPT_NET_FAIL_COUNT       3
 #endif
 
+/* 音色切换提示音与时序：9 正在切换，请稍候 / 10 切换成功 / 7 重连提示。
+ * 在线切换以新连接 READY 为成功判据，等待上限覆盖正常重连耗时；
+ * 未在线时本地换表后直接播成功。 */
+#ifndef AXK_VOICE_PROMPT_SWITCHING
+#define AXK_VOICE_PROMPT_SWITCHING       9
+#endif
+#ifndef AXK_VOICE_PROMPT_SWITCHED
+#define AXK_VOICE_PROMPT_SWITCHED        10
+#endif
+#ifndef AXK_VOICE_PROMPT_NET_RETRY
+#define AXK_VOICE_PROMPT_NET_RETRY       7
+#endif
+#ifndef AXK_VOICE_SWITCH_TIMEOUT_MS
+#define AXK_VOICE_SWITCH_TIMEOUT_MS      10000
+#endif
+#ifndef AXK_VOICE_SWITCH_PROMPT_WAIT_MS
+#define AXK_VOICE_SWITCH_PROMPT_WAIT_MS  15000
+#endif
+#ifndef AXK_VOICE_SWITCH_START_WAIT_MS
+#define AXK_VOICE_SWITCH_START_WAIT_MS   300
+#endif
+#ifndef AXK_VOICE_SWITCH_APPLY_WAIT_MS
+#define AXK_VOICE_SWITCH_APPLY_WAIT_MS   1000
+#endif
+#ifndef AXK_TASK_VOICE_SWITCH_STACK
+#define AXK_TASK_VOICE_SWITCH_STACK      512
+#endif
+#ifndef AXK_TASK_VOICE_SWITCH_PRIO
+#define AXK_TASK_VOICE_SWITCH_PRIO       6
+#endif
+
 /* 离线设备命令命中后抑制云端回复的窗口，单位毫秒；覆盖云端晚到的 ASR/LLM/TTS。
  * 本地同时丢弃 TTS，窗口结束发 [B]:[END] 并恢复。 */
 #ifndef AXK_CLOUD_REPLY_SUPPRESS_MS
@@ -519,10 +569,36 @@
 #define AXK_ASR_HOLD_MS                5000
 #endif
 
+/* 对话状态提示音：云端 ASR final 后等待回答超过该值播超时提示音一次；
+ * 超过退出阈值仍无回答时走退出清理，避免会话一直停在等待态。 */
+#ifndef AXK_UI_CUE_WAIT_WARN_MS
+#define AXK_UI_CUE_WAIT_WARN_MS        10000
+#endif
+#ifndef AXK_UI_CUE_WAIT_EXIT_MS
+#define AXK_UI_CUE_WAIT_EXIT_MS        15000
+#endif
+
+/* 对话状态提示音（11~13）起播前预充静音时长（毫秒）。
+ * 纯音短提示音默认不预充以降低起播延迟；VB6824 冷态首播会吞掉开头，
+ * 由芯片资源档案覆写为 100。 */
+#ifndef AXK_UI_CUE_PRECHARGE_MS
+#define AXK_UI_CUE_PRECHARGE_MS        0
+#endif
+
+/* 云端音乐 REMOTE_PLAYER_END 后等待续推的确认窗口（毫秒）。 */
+#ifndef AXK_MUSIC_END_CONFIRM_MS
+#define AXK_MUSIC_END_CONFIRM_MS       5000
+#endif
+
 /* 会话退出后再次唤醒的冷却窗口：避免 0.x 秒内复用连接启动新会话导致 RTC 断连。
  * 窗口内的唤醒置 pending，由定时器/连接 READY 后补建。 */
 #ifndef AXK_SESSION_COOLDOWN_MS
 #define AXK_SESSION_COOLDOWN_MS        2000
+#endif
+
+/* 会话退出时等待“我退下了”提示音播完的上限；按 131 帧 × 20ms 及预充余量取 3.5s。 */
+#ifndef AXK_EXIT_VOICE_WAIT_MS
+#define AXK_EXIT_VOICE_WAIT_MS         3500
 #endif
 
 /* 同一设备命令在离线 0xAC 与云端 ASR 两条路径重复到达时的去重窗口，单位毫秒。
@@ -581,6 +657,16 @@
  * 误以为设备已经停止重试。 */
 #ifndef AXK_CONN_RECONNECT_MAX_MS
 #define AXK_CONN_RECONNECT_MAX_MS   10000       /* 退避上限 */
+#endif
+/* 重连退避随机抖动上限（毫秒）：同批设备错峰重连，避免同时冲击网关。 */
+#ifndef AXK_CONN_RECONNECT_JITTER_MS
+#define AXK_CONN_RECONNECT_JITTER_MS 1000
+#endif
+/* WS 连上后等待业务就绪（MEDIA_READY + License）的上限（毫秒）。
+ * 正常就绪通常 1~4 秒；过长会把“服务端未就绪/旧会话未释放”拖成几十秒空白，
+ * 超时后按退避重连。 */
+#ifndef AXK_CONN_READY_TIMEOUT_MS
+#define AXK_CONN_READY_TIMEOUT_MS   10000
 #endif
 
 /* 链路质量日志：正常时每 N 次心跳打印一次；RSSI/RTT 越界或

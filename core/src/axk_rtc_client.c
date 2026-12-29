@@ -51,12 +51,14 @@ extern bool g_axk_lic_verified;
 static uint8_t  s_axk_pcm_ring[AXK_RING_BUF_SIZE][AXK_VB6824_PCM_CHUNK_SIZE];
 static volatile int  s_axk_ring_write = 0;
 static volatile int  s_axk_ring_read  = 0;
+static volatile uint32_t s_axk_ring_drop_count = 0;  /* 环形缓冲满导致的丢帧累计 */
 
 /* 环形缓冲区写入（仅读取任务调用）*/
 // 将数据写入环形缓冲区。
 static inline int axk_ring_put(const uint8_t *data) {
     int next = (s_axk_ring_write + 1) % AXK_RING_BUF_SIZE;
     if (next == s_axk_ring_read) {
+        s_axk_ring_drop_count++;
         return 0;  /* 已满 */
     }
     memcpy(s_axk_pcm_ring[s_axk_ring_write], data, AXK_VB6824_PCM_CHUNK_SIZE);
@@ -99,8 +101,15 @@ static volatile bool   s_axk_tts_prebuf_high = false;  /* TTS 期间提高起播
 static volatile bool   s_axk_tts_server_received = false; /* 服务端 TTS 已到达标志，用于智能延迟互斥 */
 static volatile bool   s_axk_interrupt_pending = false;  /* 打断后等待新的 TTS，丢弃残留帧 */
 static volatile bool   s_axk_discard_tts = false;        /* 退出后丢弃所有后续 TTS BIN 帧 */
-static volatile bool   s_axk_music_active = false;  /* 云端音乐流激活中——上行保持关闭直至收到 END */
+static volatile bool   s_axk_music_active = false;  /* 本地音乐段激活中——上行保持关闭直至收到 END */
 static volatile bool   s_axk_music_announced = false;  /* 已收到云播放资源信息，音乐即将开始——门控上行 */
+static volatile bool   s_axk_tts_speech_active = false; /* 服务端 TTS 语音播报中（区别于音乐段） */
+static volatile bool   s_axk_music_session_active = false; /* 云端音乐会话存在（跨本地段/暂停） */
+static volatile bool   s_axk_music_paused_for_chat = false; /* 唤醒词打断暂停，需用户主动继续 */
+static volatile bool   s_axk_music_user_paused = false;    /* 用户主动暂停 */
+static volatile bool   s_axk_music_end_pending = false;    /* 收到 END，进入确认窗口 */
+static uint32_t        s_axk_music_end_tick_ms = 0;
+static volatile uint32_t s_axk_tts_drain_tick_ms = 0;  /* 上一段 TTS 尾音排空时刻，用于无 BEGIN 续播间隔 */
 
 static axk_timer_handle_t  s_axk_tts_delay_timer = NULL;    /* TTS 延迟发送定时器（1500ms）*/
 static char            s_axk_tts_delay_text[64] = {0};  /* 延迟 TTS 文本缓存 */
@@ -108,6 +117,21 @@ static uint32_t        s_axk_silence_streak = 0; /* 连续静音填充的半帧�
 static uint32_t        s_axk_play_underrun_count = 0; /* 播放欠载累计次数（数据未播完即断流）*/
 static uint32_t        s_axk_play_lowwater_count = 0; /* 低水位主动暂停累计次数 */
 static uint32_t        s_axk_uplink_drop_count = 0;   /* 上行丢帧累计次数（锁忙或写出失败）*/
+
+/* 音乐段播放统计：起止时打印差值，用于判断断供、欠载与缓冲水位 */
+static bool            s_axk_music_stat_active = false;
+static volatile uint32_t s_axk_music_stat_start_ms = 0;
+static volatile uint32_t s_axk_music_stat_rx_frames = 0;
+static volatile uint32_t s_axk_music_stat_last_rx_ms = 0;
+static volatile uint32_t s_axk_music_stat_max_gap_ms = 0;
+static volatile uint32_t s_axk_music_stat_min_ring = 0;
+static volatile uint32_t s_axk_music_stat_underrun0 = 0;
+static volatile uint32_t s_axk_music_stat_lowwater0 = 0;
+static volatile uint32_t s_axk_music_stat_drop0 = 0;
+/* TTS 首帧实际送出测量：TTS_BEGIN 到第一次真正取到音频并下发 7014 的耗时 */
+static volatile uint32_t s_axk_tts_begin_tick_ms = 0;
+static volatile bool     s_axk_tts_first_audio_seen = false;
+static volatile uint32_t s_axk_tts_first_audio_ms = 0;
 
 /*===========================================================================
  * 连接状态
@@ -211,6 +235,122 @@ bool axk_client_is_music_announced(void) {
     return s_axk_music_announced;
 }
 
+// 检查云端音乐会话是否仍存在（含本地播放段、预告与暂停态）。
+bool axk_client_is_music_session_active(void) {
+    return s_axk_music_session_active || s_axk_music_active ||
+           s_axk_music_pending || s_axk_music_announced ||
+           s_axk_music_paused_for_chat || s_axk_music_user_paused;
+}
+
+// 查询是否因唤醒词打断而暂停音乐（需用户主动继续）。
+bool axk_client_is_music_paused_for_chat(void) {
+    return s_axk_music_paused_for_chat;
+}
+
+// 查询是否由用户主动暂停音乐。
+bool axk_client_is_music_user_paused(void) {
+    return s_axk_music_user_paused;
+}
+
+// 设置“唤醒词打断暂停”标记。
+void axk_client_set_music_paused_for_chat(bool paused) {
+    s_axk_music_paused_for_chat = paused;
+    if (paused) {
+        s_axk_music_user_paused = false;
+    }
+}
+
+// 设置“用户主动暂停”标记。
+void axk_client_set_music_user_paused(bool paused) {
+    s_axk_music_user_paused = paused;
+    if (paused) {
+        s_axk_music_paused_for_chat = false;
+    }
+}
+
+// 本地已请求继续播放：清暂停标记并放开续推帧门控。
+void axk_client_music_resume_local(void) {
+    s_axk_music_paused_for_chat = false;
+    s_axk_music_user_paused = false;
+    s_axk_music_end_pending = false;
+    s_axk_interrupt_pending = false;
+    /* 用户刚请求续播，首帧到达即视为新音乐段，无需等待尾音间隔。 */
+    s_axk_tts_drain_tick_ms = axk_task_get_tick_ms() - 300;
+}
+
+// 开始记录一个音乐播放段的统计。
+static void axk_music_stat_start(void) {
+    if (s_axk_music_stat_active) {
+        return;
+    }
+    s_axk_music_stat_start_ms = axk_task_get_tick_ms();
+    s_axk_music_stat_rx_frames = 0;
+    s_axk_music_stat_last_rx_ms = s_axk_music_stat_start_ms;
+    s_axk_music_stat_max_gap_ms = 0;
+    s_axk_music_stat_min_ring = AXK_RING_BUF_SIZE;
+    s_axk_music_stat_underrun0 = s_axk_play_underrun_count;
+    s_axk_music_stat_lowwater0 = s_axk_play_lowwater_count;
+    s_axk_music_stat_drop0 = s_axk_ring_drop_count;
+    s_axk_music_stat_active = true;
+}
+
+// 结束音乐段统计并打印差值、最大帧间隔与最低水位。
+static void axk_music_stat_finish(const char *reason) {
+    uint32_t now;
+    uint32_t dur_ms;
+    uint32_t min_ms;
+
+    if (!s_axk_music_stat_active) {
+        return;
+    }
+    s_axk_music_stat_active = false;
+    now = axk_task_get_tick_ms();
+    dur_ms = now - s_axk_music_stat_start_ms;
+    min_ms = s_axk_music_stat_min_ring * 10u;
+    printf("[MUSIC-STAT] end=%s dur=%lums rx=%lu gap_max=%lums "
+           "underrun=%lu lowwater=%lu ring_drop=%lu min_ring=%lums\r\n",
+           reason ? reason : "?",
+           (unsigned long)dur_ms,
+           (unsigned long)s_axk_music_stat_rx_frames,
+           (unsigned long)s_axk_music_stat_max_gap_ms,
+           (unsigned long)(s_axk_play_underrun_count - s_axk_music_stat_underrun0),
+           (unsigned long)(s_axk_play_lowwater_count - s_axk_music_stat_lowwater0),
+           (unsigned long)(s_axk_ring_drop_count - s_axk_music_stat_drop0),
+           (unsigned long)min_ms);
+}
+
+// 明确结束云端音乐会话（用户停止/退出/断连/新会话）。
+void axk_client_music_clear_session(void) {
+    axk_music_stat_finish("clear");
+    s_axk_music_session_active = false;
+    s_axk_music_active = false;
+    s_axk_music_pending = false;
+    s_axk_music_announced = false;
+    s_axk_music_paused_for_chat = false;
+    s_axk_music_user_paused = false;
+    s_axk_music_end_pending = false;
+}
+
+// 会话循环周期调用：END 后超过确认窗口无续推则结束云端音乐会话。
+void axk_client_music_poll(void) {
+    uint32_t now;
+
+    if (!s_axk_music_end_pending || !s_axk_music_session_active ||
+        s_axk_music_paused_for_chat || s_axk_music_user_paused) {
+        return;
+    }
+    now = axk_task_get_tick_ms();
+    if ((uint32_t)(now - s_axk_music_end_tick_ms) >=
+        (uint32_t)AXK_MUSIC_END_CONFIRM_MS) {
+        s_axk_music_session_active = false;
+        s_axk_music_end_pending = false;
+        s_axk_music_active = false;
+        s_axk_music_pending = false;
+        s_axk_music_announced = false;
+        printf("[BAIDU-RTC] Music session ended (confirm window expired)\r\n");
+    }
+}
+
 // 初始化 RTC 客户端，创建解码器和缓冲区。
 int axk_client_init(void) {
     if (s_axk_initialized) {
@@ -267,9 +407,14 @@ void axk_client_deinit(void) {
     axk_ring_flush();
     s_axk_tts_active = false;
     s_axk_tts_end_pending = false;
+    s_axk_tts_speech_active = false;
     s_axk_music_active = false;
     s_axk_music_pending = false;  /* 重连后残留会导致全量 BINARY 丢弃, deinit 一并清掉 */
     s_axk_music_announced = false;  /* 预告是会话内状态, 跨会话必须清零 */
+    s_axk_music_session_active = false;
+    s_axk_music_paused_for_chat = false;
+    s_axk_music_user_paused = false;
+    s_axk_music_end_pending = false;
 
     /* 停止并删除 TTS 延迟定时器 */
     if (s_axk_tts_delay_timer) {
@@ -376,11 +521,30 @@ bool axk_client_play_is_running(void) {
 
 // 断开与服务器的连接并清理状态。
 void axk_client_disconnect(void) {
+    axk_music_stat_finish("disconnect");
     s_axk_sending_audio = false;
     s_axk_play_running = false;
     s_axk_flush_requested = true;
     s_axk_interrupt_pending = false;  /* 清除打断门控 */
-    s_axk_music_announced = false;    /* 连接已断, 预告状态不得跨会话残留 */
+    /* 连接级瞬态全部清理：旧连接的 TTS/音乐状态、预缓冲与遗留文本不得跨连接残留。 */
+    s_axk_tts_active = false;
+    s_axk_tts_end_pending = false;
+    s_axk_tts_speech_active = false;
+    s_axk_tts_prebuf_high = false;
+    s_axk_tts_server_received = false;
+    s_axk_music_active = false;
+    s_axk_music_pending = false;
+    s_axk_music_announced = false;
+    s_axk_music_session_active = false;
+    s_axk_music_paused_for_chat = false;
+    s_axk_music_user_paused = false;
+    s_axk_music_end_pending = false;
+    s_axk_discard_tts = false;
+    s_axk_tts_delay_text[0] = '\0';
+    if (s_axk_tts_delay_timer) {
+        axk_timer_stop(s_axk_tts_delay_timer);
+    }
+    axk_ring_flush();
 
     /* 安全关闭 fd。
      *
@@ -559,6 +723,11 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
                 }
                 printf("[BAIDU-RTC] TTS begin\r\n");
                 s_axk_tts_active = true;
+                s_axk_tts_speech_active = true;
+                s_axk_tts_begin_tick_ms = axk_task_get_tick_ms();
+                s_axk_tts_first_audio_seen = false;
+                s_axk_tts_first_audio_ms = 0;
+                s_axk_music_end_pending = false;
                 axk_client_set_sending_audio(false);  /* TTS 期间禁用上行，防止回声 */
                 if (g_axk_opus_decoder) {
                     if (g_axk_decoder_mutex) xSemaphoreTake(g_axk_decoder_mutex, portMAX_DELAY);
@@ -582,9 +751,12 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
             case AXK_EVT_TTS_END:
                 printf("[BAIDU-RTC] TTS end\r\n");
                 /* 卡顿量化：累计欠载与低水位暂停次数；同一段回复前后对比增长量。 */
-                printf("[AUDIO] play stats: underrun=%u lowwater=%u\r\n",
+                printf("[AUDIO] play stats: underrun=%u lowwater=%u first=%lums\r\n",
                        (unsigned)s_axk_play_underrun_count,
-                       (unsigned)s_axk_play_lowwater_count);
+                       (unsigned)s_axk_play_lowwater_count,
+                       (unsigned long)(s_axk_tts_first_audio_seen ?
+                                       s_axk_tts_first_audio_ms : 0));
+                s_axk_tts_speech_active = false;
                 s_axk_tts_end_pending = true;  /* 延迟清除，等待环形缓冲排空后再清除 s_axk_tts_active */
                 s_axk_tts_prebuf_high = false;  /* TTS 结束，起播水位回到停顿表 */
                 if (!s_axk_music_active && !s_axk_music_pending && !s_axk_music_announced) {
@@ -598,16 +770,20 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
             case AXK_EVT_PLAY_AUDIO_CONTENT:
                 /* 云播放资源信息：收到即视为音乐预告，立即关闭上行。
                  * 官方事件表：云播放下发 PLAY_AUDIO_CONTENT；PLAY_AUDIO 只用于端播放 URL。 */
-                if (s_axk_discard_tts || s_axk_interrupt_pending) {
-                    printf("[BAIDU-RTC] Music announce ignored (discarding/interrupt)\r\n");
+                if (s_axk_discard_tts) {
+                    printf("[BAIDU-RTC] Music announce ignored (discarding)\r\n");
                     break;
                 }
-                if (s_axk_music_active) {
-                    break;  /* 下一首预告：音乐期上行已关闭，无需重复处理 */
-                }
-                s_axk_music_announced = true;
-                if (axk_client_is_sending_audio()) {
-                    axk_client_set_sending_audio(false);
+                /* 新内容预告：建立/延续音乐会话并清掉上一首的暂停标记。 */
+                s_axk_music_session_active = true;
+                s_axk_music_paused_for_chat = false;
+                s_axk_music_user_paused = false;
+                s_axk_music_end_pending = false;
+                if (!s_axk_music_active) {
+                    s_axk_music_announced = true;
+                    if (axk_client_is_sending_audio()) {
+                        axk_client_set_sending_audio(false);
+                    }
                 }
                 printf("[BAIDU-RTC] Music announced, uplink closed until begin/end\r\n");
                 break;
@@ -632,6 +808,7 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
                 }
                 printf("[BAIDU-RTC] Remote audio URL: %.*s%s\r\n",
                        url_len, url, cut ? "?<redacted>" : "");
+                s_axk_music_session_active = true;
                 s_axk_music_announced = true;  /* 端播放资源已确认，即将开始 */
                 /* 仅记录 URL，不发送 TTS，避免打断服务端播放 */
                 break;
@@ -639,6 +816,10 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
 
             case AXK_EVT_REMOTE_PLAYER_BEGIN:
                 printf("[BAIDU-RTC] Remote player begin — cloud music stream\r\n");
+                s_axk_music_session_active = true;
+                s_axk_music_end_pending = false;
+                s_axk_music_paused_for_chat = false;
+                s_axk_music_user_paused = false;
                 s_axk_music_announced = false;  /* 已收到 begin，宣告已消费 */
                 /* 打断后音乐流恢复（如"继续播放"无 TTS 导语）——清除打断门控与残留：
                  * interrupt_pending 只能被 TTS_BEGIN 清除, 无 TTS 时 play_task 卡死丢帧;
@@ -647,9 +828,11 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
                     s_axk_interrupt_pending = false;
                     s_axk_tts_end_pending = false;
                 }
-                /* 语音仍在播放或缓冲未排空时延迟切歌，避免音乐接管截断语音尾部 */
-                if (s_axk_tts_active || s_axk_tts_end_pending) {
+                /* 语音仍在播放或尾音缓冲未排空时延迟切歌，避免音乐接管截断语音尾部。
+                 * 只认“确实有语音在播/有尾音待排空”，不复用可能残留的 tts_active。 */
+                if (s_axk_tts_speech_active || s_axk_tts_end_pending) {
                     printf("[BAIDU-RTC] TTS still active, defer music switch\r\n");
+                    s_axk_music_active = false;
                     s_axk_music_pending = true;
                     axk_client_set_sending_audio(false);
                     if (s_axk_callbacks.on_dialog_state) {
@@ -669,6 +852,7 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
                 s_axk_tts_active = true;
                 s_axk_interrupt_pending = false;
                 s_axk_tts_prebuf_high = true;
+                axk_music_stat_start();
                 if (s_axk_callbacks.on_dialog_state) {
                     s_axk_callbacks.on_dialog_state(AXK_RTC_DIALOG_SPEAKING);
                 }
@@ -676,30 +860,44 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
 
             case AXK_EVT_REMOTE_PLAYER_END:
                 printf("[BAIDU-RTC] Remote player end\r\n");
+                axk_music_stat_finish("end");
                 /* 清除音乐流遗留的解码器状态（参数可能与 TTS 不同）*/
                 if (g_axk_opus_decoder) {
                     if (g_axk_decoder_mutex) xSemaphoreTake(g_axk_decoder_mutex, portMAX_DELAY);
                     opus_decoder_ctl(g_axk_opus_decoder, OPUS_RESET_STATE);
                     if (g_axk_decoder_mutex) xSemaphoreGive(g_axk_decoder_mutex);
                 }
-                s_axk_tts_end_pending = true;
-                s_axk_tts_prebuf_high = false;
-                /* 发送 [B]:[END] 以恢复服务端 ASR 监听状态 */
-                {
-                    char end_buf[16];
-                    int end_len = axk_protocol_build_abort_end(end_buf, sizeof(end_buf));
-                    (void)axk_client_ws_write_try(end_buf, end_len, false);
-                    printf("[BAIDU-RTC] Sent [B]:[END] to resume ASR after cloud story\r\n");
-                }
-                /* 音乐结束后重新启用上行（唤醒词打断模式） */
-                /* 结束指令在待切换期间到达：清 pending 残留，避免状态错乱 */
+                /* 不立即销毁云端会话：官方音乐 END 有 5s 确认窗，期间可能续推。
+                 * TTS 仍播报时不提前恢复上行/IDLE，交由 TTS_END 收尾。 */
+                s_axk_music_end_pending = true;
+                s_axk_music_end_tick_ms = axk_task_get_tick_ms();
                 s_axk_music_pending = false;
                 s_axk_music_active = false;
-                s_axk_music_announced = false;  /* 音乐已结束 */
-                axk_client_set_sending_audio(true);
-                if (s_axk_callbacks.on_dialog_state) {
-                    s_axk_callbacks.on_dialog_state(AXK_RTC_DIALOG_IDLE);
+                s_axk_music_announced = false;
+                s_axk_tts_end_pending = true;
+                s_axk_tts_prebuf_high = false;
+                if (!s_axk_tts_speech_active) {
+                    axk_client_set_sending_audio(true);
+                    if (s_axk_callbacks.on_dialog_state) {
+                        s_axk_callbacks.on_dialog_state(AXK_RTC_DIALOG_IDLE);
+                    }
+                } else {
+                    printf("[BAIDU-RTC] Remote player end during TTS, defer IDLE/uplink\r\n");
                 }
+                break;
+
+            case AXK_EVT_INTERRUPT:
+                printf("[BAIDU-RTC] Server interrupt\r\n");
+                axk_client_flush_audio();
+                if (s_axk_callbacks.on_dialog_state) {
+                    s_axk_callbacks.on_dialog_state(AXK_RTC_DIALOG_LISTENING);
+                }
+                break;
+
+            case AXK_EVT_LEAVING:
+                printf("[BAIDU-RTC] Server leaving, disconnect for reconnect\r\n");
+                s_axk_sending_audio = false;
+                axk_client_set_state_internal(AXK_RTC_STATE_DISCONNECTED);
                 break;
 
             case AXK_EVT_CONID:
@@ -746,6 +944,13 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
             }
             break;
 
+        case AXK_RTC_MSG_DONE:
+            printf("[BAIDU-RTC] Turn DONE\r\n");
+            if (s_axk_callbacks.on_turn_done) {
+                s_axk_callbacks.on_turn_done();
+            }
+            break;
+
         default:
             /* 参数补全提示只记录，不当作业务动作。 */
             if (text_len >= 7 && memcmp(text, "[F_EX]:", 7) == 0) {
@@ -785,6 +990,10 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
                                 /* --- [F]: 功能调用 --- */
 
     int pct = 0;
+    int relative_volume = 0;
+    int absolute_volume = 0;
+    bool has_relative_volume = false;
+    bool has_absolute_volume = false;
     const char *action = "set";
     bool vol_handled = false;
     char sid_buf[32] = {0};
@@ -851,8 +1060,22 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
                                 v = atoi(item->child->valuestring);
                             else if (item->child->type == cJSON_Number)
                                 v = item->child->valueint;
-                            if (v > 0 && v <= 100) { pct = v; }
+                            if (v >= 0 && v <= 100) { pct = v; }
                         }
+                            if (strcmp(item->child->string, "relative_volume") == 0) {
+                                if (item->child->valuestring)
+                                    relative_volume = atoi(item->child->valuestring);
+                                else if (item->child->type == cJSON_Number)
+                                    relative_volume = item->child->valueint;
+                                has_relative_volume = true;
+                            }
+                            if (strcmp(item->child->string, "absolute_volume") == 0) {
+                                if (item->child->valuestring)
+                                    absolute_volume = atoi(item->child->valuestring);
+                                else if (item->child->type == cJSON_Number)
+                                    absolute_volume = item->child->valueint;
+                                has_absolute_volume = true;
+                            }
                         }
                     }
                 } else if (param_list->type == cJSON_Object) {
@@ -870,20 +1093,52 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
                         v = atoi(value->valuestring);
                     else if (value->type == cJSON_Number)
                         v = value->valueint;
-                    if (v > 0 && v <= 100) { pct = v; }
+                    if (v >= 0 && v <= 100) { pct = v; }
                 }
+                    {
+                        cJSON *rel = cJSON_GetObjectItem(param_list, "relative_volume");
+                        cJSON *abs = cJSON_GetObjectItem(param_list, "absolute_volume");
+
+                        if (rel) {
+                            if (rel->valuestring) relative_volume = atoi(rel->valuestring);
+                            else if (rel->type == cJSON_Number) relative_volume = rel->valueint;
+                            has_relative_volume = true;
+                        }
+                        if (abs) {
+                            if (abs->valuestring) absolute_volume = atoi(abs->valuestring);
+                            else if (abs->type == cJSON_Number) absolute_volume = abs->valueint;
+                            has_absolute_volume = true;
+                        }
+                    }
                 }
             }
 
-            /* 执行音量操作 */
-            if (strcmp(action, "up") == 0) {
+            /* 执行音量操作：relative_volume → absolute_volume → mode+value */
+            if (has_relative_volume) {
+                int target = axk_volume_get_pct_int() + relative_volume;
+                if (target < 0) target = 0;
+                if (target > 100) target = 100;
+                axk_volume_set_int(target);
+                pct = target;
+                action = (relative_volume >= 0) ? "up" : "down";
+            } else if (has_absolute_volume) {
+                int target = absolute_volume;
+                if (target < AXK_FC_VOLUME_SET_MIN_PCT) target = AXK_FC_VOLUME_SET_MIN_PCT;
+                if (target > 100) target = 100;
+                axk_volume_set_int(target);
+                pct = target;
+                action = "set";
+            } else if (strcmp(action, "up") == 0) {
                 axk_volume_up();
                 pct = axk_volume_get_pct_int();
             } else if (strcmp(action, "down") == 0) {
                 axk_volume_down();
                 pct = axk_volume_get_pct_int();
             } else {
-                if (pct > 0 && pct <= 100) {
+                if (pct >= 0 && pct <= 100) {
+                    if (pct < AXK_FC_VOLUME_SET_MIN_PCT) {
+                        pct = AXK_FC_VOLUME_SET_MIN_PCT;
+                    }
                     axk_volume_set_int(pct);
                 } else {
                     pct = axk_volume_get_pct_int();
@@ -1039,6 +1294,21 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
         }
     } else {
         printf("[BAIDU-RTC] [F]: unknown function in json\r\n");
+        /* 未识别函数也回执，避免云端等不到结果卡住本轮。 */
+        if (sid_buf[0]) {
+            static char result_unknown[160];
+            snprintf(result_unknown, sizeof(result_unknown),
+                "[F]:{\"session_id\":\"%s\","
+                "\"result\":\"ok\","
+                "\"message\":\"暂不支持这个操作\"}", sid_buf);
+            if (AXK_MUTEX_TRY_OR_SKIP(s_axk_ws_mutex, 1000)) {
+                axk_websocket_client_write_data(&s_axk_ws_client,
+                    result_unknown, strlen(result_unknown), AXK_WS_OP_TEXT);
+                axk_mutex_unlock(s_axk_ws_mutex);
+            } else {
+                printf("[BAIDU-RTC] ws busy, unknown result skipped\r\n");
+            }
+        }
     }
 }
             } else {
@@ -1063,14 +1333,46 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
         if (s_axk_discard_tts) {
             break;
         }
-        /* 唤醒词打断后丢弃残留音乐帧——
-         * 服务端音乐流不会被 [B]:[BEGIN] 停止，帧仍会持续到达，
-         * 若不丢弃会与系统提示音/新 TTS 在环形缓冲中混流 */
-        if (s_axk_interrupt_pending) {
+        /* 暂停态丢弃音乐帧；TTS 应答期间放行语音帧。 */
+        if ((s_axk_music_paused_for_chat || s_axk_music_user_paused) &&
+            !s_axk_tts_speech_active) {
             break;
         }
-        /* 待切换期间丢弃音乐帧：语音排空前不入缓冲，避免混流 */
         if (s_axk_music_pending) {
+            break;
+        }
+        /* 云端在 TTS 插播后可能续推音乐帧而不补 BEGIN：
+         * 必须等 TTS 语音和尾音都排空，并留出 300ms 间隔再起新段；
+         * 不能把 TTS_END 后的残余帧误判成音乐（否则 BEGIN 被延后且状态卡死）。 */
+        if (s_axk_music_session_active && !s_axk_music_active &&
+            !s_axk_music_paused_for_chat && !s_axk_music_user_paused &&
+            !s_axk_music_pending && !s_axk_interrupt_pending &&
+            !s_axk_tts_speech_active && !s_axk_tts_active &&
+            !s_axk_tts_end_pending &&
+            (s_axk_music_end_pending ||
+             (uint32_t)(axk_task_get_tick_ms() - s_axk_tts_drain_tick_ms) >= 300)) {
+            printf("[BAIDU-RTC] Music resumed without BEGIN (session stream)\r\n");
+            if (g_axk_opus_decoder) {
+                if (g_axk_decoder_mutex) xSemaphoreTake(g_axk_decoder_mutex, portMAX_DELAY);
+                opus_decoder_ctl(g_axk_opus_decoder, OPUS_RESET_STATE);
+                if (g_axk_decoder_mutex) xSemaphoreGive(g_axk_decoder_mutex);
+            }
+            axk_client_set_sending_audio(false);
+            s_axk_music_active = true;
+            s_axk_music_pending = false;
+            s_axk_music_announced = false;
+            s_axk_music_end_pending = false;
+            s_axk_tts_active = true;
+            s_axk_tts_end_pending = false;
+            s_axk_interrupt_pending = false;
+            s_axk_tts_prebuf_high = true;
+            axk_music_stat_start();
+            if (s_axk_callbacks.on_dialog_state) {
+                s_axk_callbacks.on_dialog_state(AXK_RTC_DIALOG_SPEAKING);
+            }
+        }
+        /* 唤醒词打断后丢弃残留帧，等待新 TTS 或续推音乐 */
+        if (s_axk_interrupt_pending) {
             break;
         }
         /* Opus 透传（ac=opus）：下行 Opus → opus_decode → 环形缓冲 */
@@ -1107,6 +1409,18 @@ static void axk_client_onmessage_static(void *websocket, axk_ws_message_t *messa
                         axk_ring_put((const uint8_t *)p);
                         p += AXK_VB6824_PCM_CHUNK_SIZE;
                         total_bytes -= AXK_VB6824_PCM_CHUNK_SIZE;
+                    }
+                    if (s_axk_music_stat_active &&
+                        s_axk_music_active && !s_axk_tts_speech_active) {
+                        uint32_t now_ms = axk_task_get_tick_ms();
+                        if (s_axk_music_stat_rx_frames > 0) {
+                            uint32_t gap = now_ms - s_axk_music_stat_last_rx_ms;
+                            if (gap > s_axk_music_stat_max_gap_ms) {
+                                s_axk_music_stat_max_gap_ms = gap;
+                            }
+                        }
+                        s_axk_music_stat_last_rx_ms = now_ms;
+                        s_axk_music_stat_rx_frames++;
                     }
                 }
             }
@@ -1245,9 +1559,11 @@ void axk_client_send_heartbeat(void) {
 
 // 清空音频环形缓冲区并复位状态。
 void axk_client_flush_audio(void) {
+    axk_music_stat_finish("flush");
     s_axk_flush_requested = true;
     s_axk_tts_active = false;
     s_axk_tts_end_pending = false;
+    s_axk_tts_speech_active = false;
     s_axk_music_active = false;
     s_axk_music_pending = false;  /* 打断/flush 清 pending, 否则新 TTS 帧被 BINARY 门控丢弃 */
     s_axk_music_announced = false;  /* 打断/flush 同时清预告, 防止后续 TTS_END 被误门控 */
@@ -1333,6 +1649,7 @@ void axk_client_play_task(void *param) {
             prev_rc = 0;
             s_axk_tts_active = false;       /* flush 时清除 TTS 状态 */
             s_axk_tts_end_pending = false;
+            s_axk_tts_speech_active = false;
             s_axk_music_active = false;
             frames_this_burst = 0;
 
@@ -1375,6 +1692,7 @@ void axk_client_play_task(void *param) {
                 } else if ((axk_task_get_tick_ms() - music_pending_t0) >= MUSIC_PENDING_TIMEOUT_MS) {
                     printf("[BAIDU-RTC] Music pending timeout, force switch\r\n");
                     s_axk_music_pending = false;
+                    s_axk_music_end_pending = false;
                     s_axk_tts_end_pending = false;  /* 强制切换清残留, 防音乐期低水位暂停被抑制 */
                     music_pending_t0 = 0;
                     if (g_axk_opus_decoder) {
@@ -1386,6 +1704,7 @@ void axk_client_play_task(void *param) {
                     s_axk_tts_active = true;
                     s_axk_interrupt_pending = false;
                     s_axk_tts_prebuf_high = true;
+                    axk_music_stat_start();
                 }
             } else {
                 music_pending_t0 = 0;  /* ring 还有数据仍在排空, 重新计时 */
@@ -1398,51 +1717,66 @@ void axk_client_play_task(void *param) {
 
         /* --- 等待：累积数据，检查稳定性 --- */
         if (!playing) {
-            int prebuf_min;
-            int timeout_min;
-            if (burst_pauses == 0) {
-                /* 首次播放：150ms 起播 */
-                prebuf_min = AXK_PREBUF_START;
-            } else if (burst_pauses == 1) {
-                /* 轻度抖动：浅层回填以快速恢复 */
-                prebuf_min = AXK_PREBUF_REFILL_1;
-            } else if (burst_pauses == 2) {
-                /* 中度抖动：中等回填 */
-                prebuf_min = AXK_PREBUF_REFILL_2;
-            } else {
-                /* 频繁停顿：通过指数退避进行深度回填 */
-                prebuf_min = AXK_PREBUF_REFILL_N;
-            }
-            if (s_axk_tts_prebuf_high && prebuf_min < AXK_PREBUF_REFILL_1) {
-                /* TTS 是连续长流，起播水位不低于一次回填的水位 */
-                prebuf_min = AXK_PREBUF_REFILL_1;
-            }
-            /* 超时兜底深度与回填表绑定（半帧，最小 8）——
-             * 防止数据到达速度慢于消费速度时产生停顿振荡 */
-            timeout_min = (prebuf_min / 2 < 8) ? 8 : (prebuf_min / 2);
-            if (rc >= prebuf_min) {
-                /* 缓冲充足，立即开始播放（段间续播采用较低阈值）*/
+            if (s_axk_tts_end_pending) {
+                /* 服务端已发 TTS_END：即使此前因低水位暂停，也必须进入排空收尾；
+                 * 否则剩余 0~2 个半帧永远达不到预缓冲阈值，s_axk_tts_active 滞留。 */
                 xLastWakeTime = xTaskGetTickCount();
                 playing = true;
-            } else if (rc > 0 && rc == prev_rc) {
-                stable_ticks++;
-                /* 数据停止增长且已有起播水位：立即开播，避免整段等待 */
-                if (stable_ticks >= 3 && rc >= AXK_PREBUF_START) {
-                    xLastWakeTime = xTaskGetTickCount();
-                    playing = true;
-                } else if (stable_ticks >= 15 && rc >= timeout_min) {
-                    /* 超时兜底：数据到达过慢（150ms 无增长），按回填下限播放 */
-                    xLastWakeTime = xTaskGetTickCount();
-                    playing = true;
+            } else {
+                int prebuf_min;
+                int timeout_min;
+                if (burst_pauses == 0) {
+                    /* 首次播放：150ms 起播 */
+                    prebuf_min = AXK_PREBUF_START;
+                } else if (burst_pauses == 1) {
+                    /* 轻度抖动：浅层回填以快速恢复 */
+                    prebuf_min = AXK_PREBUF_REFILL_1;
+                } else if (burst_pauses == 2) {
+                    /* 中度抖动：中等回填 */
+                    prebuf_min = AXK_PREBUF_REFILL_2;
                 } else {
+                    /* 频繁停顿：通过指数退避进行深度回填 */
+                    prebuf_min = AXK_PREBUF_REFILL_N;
+                }
+                if (s_axk_tts_prebuf_high && prebuf_min < AXK_PREBUF_START) {
+                    /* TTS 首次起播使用 TTS 起播水位；停顿后的回填仍按回填表 */
+                    prebuf_min = AXK_PREBUF_START;
+                }
+                if (s_axk_music_active && !s_axk_tts_speech_active &&
+                    prebuf_min < AXK_MUSIC_PREBUF_START) {
+                    /* 音乐段专用深起播水位；TTS 插入时仍走浅门限 */
+                    prebuf_min = AXK_MUSIC_PREBUF_START;
+                }
+                /* 超时兜底深度与回填表绑定（半帧，最小 8）——
+                 * 防止数据到达速度慢于消费速度时产生停顿振荡 */
+                timeout_min = (prebuf_min / 2 < 8) ? 8 : (prebuf_min / 2);
+                if (rc >= prebuf_min) {
+                    /* 缓冲充足，立即开始播放（段间续播采用较低阈值）*/
+                    xLastWakeTime = xTaskGetTickCount();
+                    playing = true;
+                } else if (rc > 0 && rc == prev_rc) {
+                    int stable_min;
+                    stable_ticks++;
+                    stable_min = (s_axk_music_active && !s_axk_tts_speech_active) ?
+                                 prebuf_min : AXK_PREBUF_START;
+                    /* 数据停止增长且已有起播水位：立即开播，避免整段等待 */
+                    if (stable_ticks >= 3 && rc >= stable_min) {
+                        xLastWakeTime = xTaskGetTickCount();
+                        playing = true;
+                    } else if (stable_ticks >= 15 && rc >= timeout_min) {
+                        /* 超时兜底：数据到达过慢（150ms 无增长），按回填下限播放 */
+                        xLastWakeTime = xTaskGetTickCount();
+                        playing = true;
+                    } else {
+                        axk_task_delay_ms(10);
+                        continue;
+                    }
+                } else {
+                    stable_ticks = 0;
+                    prev_rc = rc;
                     axk_task_delay_ms(10);
                     continue;
                 }
-            } else {
-                stable_ticks = 0;
-                prev_rc = rc;
-                axk_task_delay_ms(10);
-                continue;
             }
         }
 
@@ -1450,11 +1784,22 @@ void axk_client_play_task(void *param) {
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(AXK_VB6824_PCM_CHUNK_MS));
         memset(half, 0, sizeof(half));
 
+        if (s_axk_music_stat_active) {
+            uint32_t ring_now = (uint32_t)axk_ring_count();
+            if (ring_now < s_axk_music_stat_min_ring) {
+                s_axk_music_stat_min_ring = ring_now;
+            }
+        }
         if (axk_ring_get(half)) {
             s_axk_silence_streak = 0;  /* 已恢复真实数据 */
             /* 本地提示音播放中：不向语音模块写数据，两路数据交错会切碎提示音 */
             if (g_axk_sys_voic_playing) {
                 continue;
+            }
+            if (s_axk_tts_speech_active && !s_axk_tts_first_audio_seen) {
+                s_axk_tts_first_audio_seen = true;
+                s_axk_tts_first_audio_ms =
+                    axk_task_get_tick_ms() - s_axk_tts_begin_tick_ms;
             }
             g_axk_audio_id++;
             axk_pal_audio_play((uint8_t *)half, AXK_VB6824_PCM_CHUNK_SIZE + 2);
@@ -1484,15 +1829,19 @@ void axk_client_play_task(void *param) {
                 s_axk_play_underrun_count++;
             }
             s_axk_silence_streak = 0;
-            /* 缓冲已排空：清除待定的 TTS_END 标志 */
-            if (s_axk_tts_end_pending) {
+            /* 缓冲已排空：清除待定的 TTS_END 标志（若 tts_active 只是无语音的残留状态
+             * 也一并清掉，确保后续音乐切换不被卡死） */
+            if (s_axk_tts_end_pending ||
+                (!s_axk_music_active && !s_axk_tts_speech_active)) {
                 s_axk_tts_active = false;
                 s_axk_tts_end_pending = false;
+                s_axk_tts_drain_tick_ms = axk_task_get_tick_ms();
             }
             /* 缓冲已排空且音乐待播放：执行导读到音乐的切换 */
             if (s_axk_music_pending && !s_axk_tts_active && axk_ring_count() == 0) {
                 printf("[BAIDU-RTC] TTS drained, switch to music\r\n");
                 s_axk_music_pending = false;
+                s_axk_music_end_pending = false;
                 if (g_axk_opus_decoder) {
                     if (g_axk_decoder_mutex) xSemaphoreTake(g_axk_decoder_mutex, portMAX_DELAY);
                     opus_decoder_ctl(g_axk_opus_decoder, OPUS_RESET_STATE);
@@ -1502,6 +1851,7 @@ void axk_client_play_task(void *param) {
                 s_axk_tts_active = true;
                 s_axk_interrupt_pending = false;
                 s_axk_tts_prebuf_high = true;
+                axk_music_stat_start();
             }
             /* 环形缓冲排空 → 回到等待状态，输出突发统计 */
             burst_pauses++;

@@ -25,6 +25,7 @@
 #include <stdbool.h>
 
 #include "axk_pal/axk_pal_platform_check.h"
+#include "axk_config.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,6 +39,8 @@ extern "C" {
 #define AXK_RTC_PREFIX_EVENT       "[E]:"
 #define AXK_RTC_PREFIX_QUESTION    "[Q]:"
 #define AXK_RTC_PREFIX_ANSWER      "[A]:"
+#define AXK_RTC_PREFIX_ANSWER_END  "[AE]:"
+#define AXK_RTC_CMD_DONE           "DONE"
 #define AXK_RTC_PREFIX_TEXT        "[T]:"
 #define AXK_RTC_PREFIX_TTS         "[TTS]:"
 #define AXK_RTC_PREFIX_BREAK       "[B]:"
@@ -67,6 +70,9 @@ extern "C" {
 #define AXK_RTC_EVT_MEDIA_READY       "[E]:[MEDIA]:[READY]:"
 #define AXK_RTC_EVT_TAG_MSG           "[E]:[TAG_MSG]:"
 #define AXK_RTC_EVT_MEDIA_GENERATE    "[E]:[MEDIA_GENERATE_RESULT]:"
+#define AXK_RTC_EVT_INTERRUPT         "[E]:[INTERRUPT]"
+#define AXK_RTC_EVT_VOICE_INTERRUPT   "[E]:[VOICE_INTERRUPT]"
+#define AXK_RTC_EVT_LEAVING           "[E]:[LEAVING]"
 
 /* --- License 认证 [E]: 子类型 --- */
 #define AXK_RTC_LIC_MUST              "[E]:[LIC]:[MUST]"
@@ -111,8 +117,9 @@ typedef enum {
     AXK_RTC_MSG_UNKNOWN = 0,
     AXK_RTC_MSG_EVENT,          /* [E]: 事件 */
     AXK_RTC_MSG_QUESTION,       /* [Q]: ASR 结果 */
-    AXK_RTC_MSG_ANSWER,         /* [A]: LLM 回答 */
+    AXK_RTC_MSG_ANSWER,         /* [A]: LLM 回答（含 [AE]: 终稿） */
     AXK_RTC_MSG_AUDIO_BIN,      /* 二进制 PCM 音频 */
+    AXK_RTC_MSG_DONE,           /* DONE：本轮结束 */
 } axk_rtc_msg_type_t;
 
 /** 事件类型（由 [E]: 消息解析得到）。 */
@@ -135,6 +142,8 @@ typedef enum {
     AXK_EVT_TAG_MSG,            /* 自定义标签 */
     AXK_EVT_MEDIA_GENERATE,     /* 图片生成结果 */
     AXK_EVT_INT_WORD_HIT,       /* 云端打断词命中 */
+    AXK_EVT_INTERRUPT,          /* 服务端打断 */
+    AXK_EVT_LEAVING,            /* 服务端断开 */
 } axk_rtc_event_t;
 
 /** ASR 结果类型。 */
@@ -150,6 +159,7 @@ typedef enum {
     AXK_ANSWER_FINAL = 0,       /* [A]: 最终回答 */
     AXK_ANSWER_MID,             /* [A]:[M]: 中间回答（流式） */
     AXK_ANSWER_HINT,            /* [A]:[H]: 提示语 */
+    AXK_ANSWER_END,             /* [AE]: 回答终稿 */
 } axk_rtc_answer_type_t;
 
 /** 连接状态。 */
@@ -197,6 +207,9 @@ typedef struct {
     char instance_id[128];          /* 方式一：aiAgentInstanceId */
     char token[256];                /* 方式一：context.token */
 #endif
+#if AXK_VOIC_PACKED
+    char tts_vcn[16];               /* 在线 TTS 音色编号；空则用云端默认 */
+#endif
     char server_url[2048];          /* 完整连接 URL（含 URL 编码后的 cfg） */
 } axk_rtc_config_t;
 
@@ -209,6 +222,7 @@ typedef struct {
     void (*on_audio_data)(const uint8_t *data, size_t len);
     void (*on_license_result)(bool passed);
     void (*on_error)(const char *err_msg);
+    void (*on_turn_done)(void);          /* DONE：本轮结束（可空） */
 } axk_rtc_event_callbacks_t;
 
 /*===========================================================================

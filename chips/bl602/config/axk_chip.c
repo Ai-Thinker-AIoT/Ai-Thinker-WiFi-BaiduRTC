@@ -5,16 +5,19 @@
  * @date      2026-08-24
  * @version   1.0.0
  *
- * 当前职责：向核心库注入 29 段系统语音资源表（index 1-29，9~19 为空槽）。
+ * 当前职责：向核心库注入 29 段系统语音资源表（index 1-29，11~13 为对话状态
+ * 提示音，其余 9~19 为空槽）。
  */
 
 #include "axk_chip.h"
 #include "axk_voic_cfg.h"
+#include "voice/axk_ui_cue.h"
 #include "axk_rtc_audio.h"
 #include "axk_hw_cfg.h"
 #include "axk_pal/axk_pal_gpio.h"
 
-/* 系统语音提示表：index 1..29 对应产品语音资源；9~19 为空槽（源文件保留未编入）。 */
+/* 系统语音提示表：index 1..29 对应产品语音资源；11~13 为对话状态提示音，
+ * 其余 9~19 为空槽（源文件保留未编入）。 */
 static const axk_voic_entry_t s_sys_voic_table[] = {
     { wo_zai_opus, sizeof(wo_zai_opus) },                                /* 1: 我在这里 */
     { kai_shi_pei_wang_opus, sizeof(kai_shi_pei_wang_opus) },            /* 2: 开始配网 */
@@ -27,9 +30,9 @@ static const axk_voic_entry_t s_sys_voic_table[] = {
     { shang_dian_ti_shi_opus, sizeof(shang_dian_ti_shi_opus) },          /* 8: 上电提示音 */
     { 0, 0 },                                                            /* 9: 未使用（旧验证码） */
     { 0, 0 },                                                            /* 10: 未使用 */
-    { 0, 0 },                                                            /* 11: 未使用 */
-    { 0, 0 },                                                            /* 12: 未使用 */
-    { 0, 0 },                                                            /* 13: 未使用 */
+    { axk_ui_cue_forward_opus, sizeof(axk_ui_cue_forward_opus) },        /* 11: 对话正向提示音 */
+    { axk_ui_cue_reverse_opus, sizeof(axk_ui_cue_reverse_opus) },        /* 12: 对话反向提示音 */
+    { axk_ui_cue_timeout_opus, sizeof(axk_ui_cue_timeout_opus) },        /* 13: 对话超时提示音 */
     { 0, 0 },                                                            /* 14: 未使用 */
     { 0, 0 },                                                            /* 15: 未使用 */
     { 0, 0 },                                                            /* 16: 未使用 */

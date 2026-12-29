@@ -30,13 +30,16 @@ extern "C" {
 
 /**
  * @brief  查询并下载平台登记的出厂固件到非活动 FW 槽，含整包重试与校验。
+ *
+ * 只接受剥离平台包头后为合法 BFNP/FCFG 镜像的固件；双层包头按坏包拒绝。
+ *
  * @param[out] fw_len 固件本体长度（成功后有效）
  * @return  AXK_HTTP_OTA_OK 成功；负值错误码
  */
 int axk_http_ota_fetch_factory(uint32_t *fw_len);
 
 /**
- * @brief  把已下载校验的 FW 备份槽切换为启动槽（不重启）。
+ * @brief  把已下载校验的 FW 备份槽切换为启动槽并回读分区表确认（不重启）。
  * @param[in] fw_len 固件本体长度
  * @return  AXK_HTTP_OTA_OK 成功；负值错误码
  */

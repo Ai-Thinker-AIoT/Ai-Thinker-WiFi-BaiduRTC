@@ -11,7 +11,7 @@
 
 **Baidu RTC voice firmware for Ai-Thinker AI-WB2 series and AI-M64 series modules**
 
-[![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE) [![Release](https://img.shields.io/badge/release-v1.3-blue?style=for-the-badge)](https://github.com/Ai-Thinker-AIoT/Ai-Thinker-BaiduRTC/releases) [![Docs](https://img.shields.io/badge/docs-development--setup-informational?style=for-the-badge)](docs/development-setup.md)
+[![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE) [![Release](https://img.shields.io/badge/release-v1.4-blue?style=for-the-badge)](https://github.com/Ai-Thinker-AIoT/Ai-Thinker-BaiduRTC/releases) [![Docs](https://img.shields.io/badge/docs-development--setup-informational?style=for-the-badge)](docs/development-setup.md)
 
 [Quick Start](#quick-start) · [Architecture](#architecture) · [Modules](#supported-modules) · [Documentation](docs/development-setup.md) · [Contributing](CONTRIBUTING.md) · [简体中文](README.zh.md)
 
@@ -19,16 +19,16 @@
 
 ---
 
-Ai-Thinker-BaiduRTC is a Baidu RTC voice firmware for Ai-Thinker Wi-Fi modules. It supports wake-word interaction, cloud conversation, offline commands, provisioning and OTA for the AI-WB2 and AI-M64 module series.
+Ai-Thinker-BaiduRTC is a Baidu RTC voice firmware for Ai-Thinker Wi-Fi modules. It provides wake-word interaction, cloud conversation, offline commands and device control for the AI-WB2 and AI-M64 module series.
 
 ## Features
 
-- Wake word, cloud ASR, Baidu RTC conversation and TTS playback
-- Offline voice commands, device actions and MCP dispatch
-- BLE provisioning for AI-WB2; web provisioning for AI-M64
-- Network OTA, voice module OTA and factory reset
-- Shared application and core code for both module series
-- Architecture checks, host unit tests and public comment scanning
+- Realtime Baidu RTC voice conversation: wake word, cloud ASR and TTS playback
+- Offline voice commands and device control
+- Flexible UART-MCP integration: use the module as the main controller, or as the offline/online voice control core while an existing MCU executes actions, reducing integration effort and speeding up project validation
+- Conversation state cue tones: forward, reverse and timeout prompts
+- Multiple selectable voice roles (AI-M64) with synchronized local prompts and cloud voice
+- Support for AI-WB2 and AI-M64 module series
 
 ## Supported Modules
 
@@ -44,14 +44,14 @@ Product documentation: [AI-WB2](https://docs.ai-thinker.com/en/wb2/) · [AI-M64]
 ```text
 ┌─────────────────────────────────────────────────────┐
 │ app/ modules/ features/                             │
-│ Application flow, MCP/AT, optional features         │
+│ Application flow, protocol modules, features        │
 ├─────────────────────────────────────────────────────┤
 │ core/                                               │
-│ RTC protocol, audio pipeline, PAL contracts,        │
+│ RTC protocol, audio pipeline, PAL interfaces,       │
 │ WebSocket client                                    │
 ├─────────────────────────────────────────────────────┤
 │ chips/<target>/ + core/port/<target>/               │
-│ Board support, HAL, reference configuration, build  │
+│ Board support, HAL, reference configuration, build   │
 ├─────────────────────────────────────────────────────┤
 │ lib/                                                │
 │ Libraries required for a complete firmware image    │
@@ -114,7 +114,7 @@ Close other programs that use the serial port before flashing. See the [developm
 | `lib/` | Libraries required for a complete firmware image |
 | `docs/` | Development setup documentation |
 | `tests/` | Host-side tests |
-| `tools/` | Architecture checks, OTA packaging and comment scanning |
+| `tools/` | Build, packaging and development helper tools |
 
 ## Documentation
 

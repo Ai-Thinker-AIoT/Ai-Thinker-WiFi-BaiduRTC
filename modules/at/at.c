@@ -44,6 +44,7 @@
 #include "axk_rtc_crypto.h"
 #include "axk_rtc_volume.h"
 #include "axk_rtc_audio.h"
+#include "axk_rtc_client.h"
 #include "axk_rtc_cfg.h"
 #include "ota.h"
 #include "axk_hal_voice.h"
@@ -222,6 +223,15 @@ static void at_play_tone(char *buf, int len, int argc, char **argv)
     }
     if (!axk_audio_is_voic_available(index)) {
         printf_at("[ERROR]play_tone %d unavailable\r\n", index);
+        return;
+    }
+    /* 测试提示音只用于调试：任何云端/本地播放任务在播或排队时直接拒绝，
+     * 避免与云端音乐、LLM 回复语音、系统提示音争抢解码器与输出通道。 */
+    if (axk_audio_is_busy() || axk_client_is_tts_active() ||
+        axk_client_is_music_active() || axk_client_is_music_pending() ||
+        axk_client_is_music_announced()) {
+        printf("[AT] play-tone %d rejected: playback active\r\n", index);
+        printf_at("[ERROR]play_tone busy: audio playback active\r\n");
         return;
     }
     /* 测试音播报：不改变 ASR 使能状态 */
@@ -731,6 +741,50 @@ static void at_webprov(char *buf, int len, int argc, char **argv)
     }
 }
 
+#if AXK_VOIC_PACKED
+/*==============================*
+ *   voice-role-set / get       *
+ *==============================*/
+/**
+ * @brief 设置本地音色编号并触发在线音色同步重连。
+ */
+static void at_voice_role_set(char *buf, int len, int argc, char **argv)
+{
+    char *end = NULL;
+    long role;
+    (void)buf; (void)len;
+
+    if (argc != 2) {
+        printf_at(CLI_MSG_ERROR, "voice-role-set <0~2>");
+        return;
+    }
+    role = strtol(argv[1], &end, 10);
+    if (end == argv[1] || *end != '\0' || role < 0) {
+        printf_at(CLI_MSG_ERROR, "VOICE_ROLE_INVALID");
+        return;
+    }
+    if (axk_rtc_voice_role_set((int)role) != 0) {
+        printf_at(CLI_MSG_ERROR, "VOICE_ROLE_INVALID");
+        return;
+    }
+    printf_at("{\"role\":\"AI board\",\"msgType\":\"voice-role\","
+              "\"data\":{\"role\":%d},\"status\":\"OK\"}\r\n", (int)role);
+    printf("[BAIDU-RTC-AT] voice role set to %d, reconnect triggered\r\n", (int)role);
+}
+
+/**
+ * @brief 查询当前本地音色编号。
+ */
+static void at_voice_role_get(char *buf, int len, int argc, char **argv)
+{
+    (void)buf; (void)len; (void)argc; (void)argv;
+
+    printf_at("{\"role\":\"AI board\",\"msgType\":\"voice-role\","
+              "\"data\":{\"role\":%d},\"status\":\"OK\"}\r\n",
+              axk_rtc_voice_role_get());
+}
+#endif /* AXK_VOIC_PACKED */
+
 /*==============================*
  *   命令表与模块描述符          *
  *==============================*/
@@ -744,6 +798,10 @@ const static struct cli_command s_at_cmds[] STATIC_CLI_CMD_ATTRIBUTE = {
     {"play-tone", "play tone <1~29> (9~19 unavailable)", at_play_tone},
     {"stack-hwm", "show task stack high water mark", at_stack_hwm},
     {"webprov", "webprov <start|stop|status>", at_webprov},
+#if AXK_VOIC_PACKED
+    {"voice-role-set", "voice role set <0~2>", at_voice_role_set},
+    {"voice-role-get", "show current voice role", at_voice_role_get},
+#endif
 #if !AXK_USE_METHOD_2
     {"brtc-instance-set", "set instance_id token for method 1", at_brtc_instance_set},
     {"brtc-instance-get", "show current instance_id token", at_brtc_instance_get},

@@ -39,3 +39,17 @@
 ## 安全问题
 
 不要用公开 Issue 报告安全漏洞。请通过 GitHub Security Advisories 私下联系维护者。
+
+## 发布流程
+
+- 版本号由两颗芯片的 `chips/<chip>/config/axk_rtc_cfg.h` 中 `FW_VERSION` 指定，发布前两处保持一致。
+- 发布前更新 `CHANGELOG.md`、`README.md`/`README.zh.md` 和相关开发文档，同步发布所需的库文件与 `chips/bl616cl/7014_update/` 语音包，并从干净工作树执行：
+
+  ```sh
+  make check
+  make CHIP=bl616cl check-7014-ota
+  make CHIP=bl616cl check-616cl-ota
+  ```
+
+- 公开仓 `main` 的每个正式版本只保留一个发布提交，提交信息为 `chore(release): 发布版本到X.Y`；功能开发提交只留在功能分支和 PR 中，不直接推送到 `main`。发布前用 `git log --oneline` 确认历史只有初始化提交和历次发布提交。
+- 发布提交打 annotated tag `vX.Y` 并创建 GitHub Release，附件固定包含 5 类固件产物与 `SHA256SUMS`。

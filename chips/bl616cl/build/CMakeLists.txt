@@ -90,23 +90,17 @@ endif()
 add_compile_definitions(AXK_USE_METHOD_2=1 AXK_RTOS_TYPE=AXK_RTOS_FREERTOS)
 add_compile_definitions(AXK_UNIFIED_CMD_ENABLE=1)
 
-# 芯片参考配置（唯一事实源）：模块清单与角色语音选择取自 config/axk_chip.mk，
-# 构建脚本只读该文件，新增模块或角色不必在构建脚本里重复登记
+# 芯片参考配置（唯一事实源）：模块清单取自 config/axk_chip.mk，
+# 构建脚本只读该文件，新增模块不必在构建脚本里重复登记
 file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/../config/axk_chip.mk AXK_CHIP_MK)
 foreach(line ${AXK_CHIP_MK})
     if(line MATCHES "^AXK_MODULES[ \t]*:=[ \t]*(.*)$")
         set(AXK_MODULES "${CMAKE_MATCH_1}")
-    elseif(line MATCHES "^AXK_ROLE[ \t]*:=[ \t]*(.*)$")
-        set(AXK_ROLE "${CMAKE_MATCH_1}")
     endif()
 endforeach()
 string(STRIP "${AXK_MODULES}" AXK_MODULES)
-string(STRIP "${AXK_ROLE}" AXK_ROLE)
 separate_arguments(AXK_MODULE_LIST UNIX_COMMAND "${AXK_MODULES}")
 
-if(AXK_ROLE)
-    add_compile_definitions(ROLE_${AXK_ROLE})
-endif()
 add_compile_definitions(BAIDU_RTC_ENABLE)
 
 # mm 组件默认关闭空闲水位跟踪；FreeRTOS 的 xPortGetMinimumEverFreeHeapSize()

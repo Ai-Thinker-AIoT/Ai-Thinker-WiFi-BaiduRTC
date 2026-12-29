@@ -55,17 +55,6 @@ static int                    s_axk_voic_count = 0;
 /* 异步播放请求：ASR/UART 回调只置位，由系统播放任务在空闲时播放。 */
 static volatile uint8_t s_axk_voic_request = 0;
 
-/* 异步音量请求：播放中不切 PA，空闲时在下一句回复前应用。 */
-static volatile uint8_t s_axk_volume_request = 0;
-static volatile uint8_t s_axk_volume_request_valid = 0;
-
-// 异步请求应用语音器件音量，不阻塞调用上下文。
-void axk_audio_request_volume(uint8_t level)
-{
-    s_axk_volume_request = level;
-    s_axk_volume_request_valid = 1;
-}
-
 // 异步请求播放系统语音，不阻塞调用上下文。
 void axk_audio_request_voic(uint8_t index)
 {
@@ -128,7 +117,22 @@ void axk_audio_play_sys_voic_with_pcm(int index) {
     }
     const axk_voic_entry_t *entry = &s_axk_voic_table[index - 1];
     const uint8_t *p_data = entry->data;
+#if AXK_VOIC_PACKED
+    int frame_count = 0;
+    {
+        uint32_t pos = 0;
+        while (pos < entry->len) {
+            uint8_t flen = p_data[pos++];
+            if (flen == 0 || pos + flen > entry->len) {
+                break;
+            }
+            pos += flen;
+            frame_count++;
+        }
+    }
+#else
     int frame_count = (int)(entry->len / 40);
+#endif
     if (frame_count <= 0) {
         printf("[AUDIO] voic data empty: %d\r\n", index);
         return;
@@ -143,14 +147,26 @@ void axk_audio_play_sys_voic_with_pcm(int index) {
 
     printf("[AUDIO] play sys voic index: %d, frames: %d\r\n", index, frame_count);
 
-    /* 冷启动后预充语音器件编解码器，避免首音节丢失 */
-    static uint8_t s_silence[322] = {0};
-    for (int s = 0; s < 10; s++) {
-        if (s_axk_sys_voic_stop) {
-            break;
+    /* 对话状态提示音是 160~200ms 短音，默认不预充以降低起播延迟；
+     * 部分平台（如 VB6824）冷态首播会吞掉开头，由芯片资源档案配置预充时长。
+     * 其他系统提示音固定预充 100ms，避免冷启动首音节丢失。 */
+    {
+        bool is_ui_cue = (index == AXK_VOIC_IDX_UI_FORWARD ||
+                          index == AXK_VOIC_IDX_UI_REVERSE ||
+                          index == AXK_VOIC_IDX_UI_TIMEOUT);
+        int precharge_ms = is_ui_cue ? AXK_UI_CUE_PRECHARGE_MS : 100;
+
+        if (precharge_ms > 0) {
+            static uint8_t s_silence[322] = {0};
+            int steps = (precharge_ms + 9) / 10;
+            for (int s = 0; s < steps; s++) {
+                if (s_axk_sys_voic_stop) {
+                    break;
+                }
+                axk_pal_audio_play(s_silence, 322);
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
         }
-        axk_pal_audio_play(s_silence, 322);
-        vTaskDelay(pdMS_TO_TICKS(10));
     }
 
     TickType_t xLastWakeTime = xTaskGetTickCount();
@@ -160,11 +176,25 @@ void axk_audio_play_sys_voic_with_pcm(int index) {
     if (g_axk_opus_decoder) opus_decoder_ctl(g_axk_opus_decoder, OPUS_RESET_STATE);
     if (g_axk_decoder_mutex) xSemaphoreGive(g_axk_decoder_mutex);
 
+#if AXK_VOIC_PACKED
+    uint32_t packed_pos = 0;
+#endif
     for (int i = 0; i < frame_count; i++) {
         if (s_axk_sys_voic_stop) {
             printf("[AUDIO] stop sys voic index: %d\r\n", index);
             break;
         }
+#if AXK_VOIC_PACKED
+        uint8_t frame_len = p_data[packed_pos++];
+        if (frame_len == 0 || packed_pos + frame_len > entry->len) {
+            printf("[AUDIO] packed frame err: pos=%lu len=%u\r\n",
+                   (unsigned long)packed_pos, (unsigned)frame_len);
+            break;
+        }
+        const uint8_t *frame_data = p_data + packed_pos;
+        int len = frame_len;
+        packed_pos += frame_len;
+#else
         const uint8_t *frame_data = p_data + 40 * i;
         int len = 40;
         /* 从末尾确定实际数据长度（跳过尾部零填充） */
@@ -176,6 +206,7 @@ void axk_audio_play_sys_voic_with_pcm(int index) {
         }
         if (len < 1) { len = 1; }
         if (len > 40) { len = 40; }
+#endif
 
         static opus_int16 s_voic_pcm[BUFFER_SAMPLES];
         if (g_axk_decoder_mutex) xSemaphoreTake(g_axk_decoder_mutex, portMAX_DELAY);
@@ -303,6 +334,12 @@ bool axk_audio_is_playing(void)
     return (s_axk_sys_voic_is_playing != 0) || (g_axk_sys_voic_playing != 0);
 }
 
+/* 系统提示音是否已进入实际播放循环（播放任务已锁定当前语音条目）。 */
+bool axk_audio_is_voic_started(void)
+{
+    return s_axk_sys_voic_is_playing != 0;
+}
+
 /* 设置 OTA 独占标志：普通提示音不再排队，22/23/24 仍允许。 */
 void axk_audio_set_ota_suspend(uint8_t suspend)
 {
@@ -343,6 +380,7 @@ static volatile uint8_t s_prompt_dialog_start;
 static volatile uint8_t s_prompt_dialog_end;
 static volatile uint8_t s_prompt_prov_enter;
 static volatile uint8_t s_prompt_cancel;
+static volatile uint8_t s_prompt_suspend;
 
 static uint8_t  s_prompt_dialog_active;
 static uint8_t  s_prompt_ready_once;
@@ -373,11 +411,86 @@ bool axk_audio_activation_prompt_active(void)
             g_axk_sys_voic_playing == AXK_PROMPT_IDX_READY) ? true : false;
 }
 
+void axk_audio_prompt_suspend(uint8_t suspend)
+{
+    s_prompt_suspend = suspend ? 1 : 0;
+    if (!suspend) {
+        return;
+    }
+    /* 丢弃暂停前积压的自动提示，避免音色切换结束后补播旧提示。 */
+    s_prompt_got_ip = 0;
+    s_prompt_connecting = 0;
+    s_prompt_ready = 0;
+    s_prompt_conn_fail = 0;
+    s_prompt_license_fail = 0;
+    s_prompt_wait_param = 0;
+    s_prompt_disconnected = 0;
+    s_prompt_4_pending = 0;
+    s_prompt_4_started = 0;
+    s_prompt_28_pending = 0;
+    s_prompt_29_pending = 0;
+    s_prompt_29_played = 0;
+    s_prompt_wait_param_active = 0;
+    s_prompt_wait_param_tick = 0;
+    s_prompt_got_ip_tick = 0;
+    s_prompt_disconnect_tick = 0;
+    s_prompt_ready_tick = 0;
+    s_prompt_conn_fail_count = 0;
+}
+
+/* 对话状态提示音：与系统/回答共用音频通道，忙时直接丢弃，绝不等待。 */
+int axk_audio_try_play_ui_cue(axk_audio_ui_cue_t cue)
+{
+    int index;
+
+    switch (cue) {
+    case AXK_AUDIO_UI_CUE_FORWARD:
+        index = AXK_VOIC_IDX_UI_FORWARD;
+        break;
+    case AXK_AUDIO_UI_CUE_REVERSE:
+        index = AXK_VOIC_IDX_UI_REVERSE;
+        break;
+    case AXK_AUDIO_UI_CUE_TIMEOUT:
+        index = AXK_VOIC_IDX_UI_TIMEOUT;
+        break;
+    default:
+        return 0;
+    }
+    if (s_axk_audio_ota_suspend || s_prompt_suspend) {
+        return 0;
+    }
+    if (g_axk_sys_voic_playing != 0 || s_axk_sys_voic_is_playing != 0 ||
+        s_axk_voic_request != 0) {
+        return 0;
+    }
+    if (!axk_audio_is_voic_available(index)) {
+        return 0;
+    }
+    s_voice_skip_asr_ctrl = 1;
+    g_axk_sys_voic_playing = (uint8_t)index;
+    printf("[AUDIO] ui cue queued idx=%d\r\n", index);
+    return 1;
+}
+
 void axk_audio_prompt_notify(axk_audio_prompt_event_t event)
 {
     uint32_t now = axk_task_get_tick_ms();
     if (now == 0) {
         now = 1;
+    }
+
+    if (s_prompt_suspend) {
+        /* 暂停期间仍记录对话/配网状态，恢复后由状态机消费。 */
+        if (event == AXK_AUDIO_PROMPT_DIALOG_START) {
+            s_prompt_dialog_start = 1;
+        } else if (event == AXK_AUDIO_PROMPT_DIALOG_END) {
+            s_prompt_dialog_end = 1;
+        } else if (event == AXK_AUDIO_PROMPT_PROV_ENTER) {
+            s_prompt_prov_enter = 1;
+        } else if (event == AXK_AUDIO_PROMPT_CANCEL) {
+            s_prompt_cancel = 1;
+        }
+        return;
     }
 
     switch (event) {
@@ -458,6 +571,9 @@ static void axk_audio_prompt_poll(void)
 {
     uint32_t now = axk_task_get_tick_ms();
 
+    if (s_prompt_suspend) {
+        return;
+    }
     if (s_prompt_prov_enter) {
         s_prompt_prov_enter = 0;
         /* 配网是一次新的联网：重置首次联网与断连状态，保证配网后的
@@ -658,23 +774,17 @@ void axk_audio_play_sys_task(void *param) {
         if (g_axk_sys_voic_playing) {
             axk_audio_play_sys_voic(g_axk_sys_voic_playing);
         } else {
-            /* 音量先于下一句回复生效：当前音频（系统提示/云端 TTS）结束后
-             * 先应用暂存音量，再播回复，用户能在回复里听到新音量。 */
-            if (s_axk_volume_request_valid && !axk_client_is_tts_active()) {
-                uint8_t level = s_axk_volume_request;
-                s_axk_volume_request_valid = 0;
-                axk_pal_audio_set_volume(AXK_VB(level));
-            }
             if (s_axk_voic_request != 0) {
                 uint8_t index = s_axk_voic_request;
                 s_axk_voic_request = 0;
-                /* 异步请求同样受 OTA 门控：OTA 期间不播联网/激活类提示。 */
-                if ((!s_axk_audio_ota_suspend || axk_audio_is_ota_prompt(index)) &&
+                /* 异步请求同样受 OTA 门控与音色切换暂停：期间不播联网/激活类提示。 */
+                if (!s_prompt_suspend &&
+                    (!s_axk_audio_ota_suspend || axk_audio_is_ota_prompt(index)) &&
                     axk_audio_is_voic_available(index)) {
                     s_voice_skip_asr_ctrl = 1;
                     g_axk_sys_voic_playing = index;
                 }
-            } else if (!s_axk_volume_request_valid) {
+            } else {
                 axk_audio_prompt_poll();
             }
         }

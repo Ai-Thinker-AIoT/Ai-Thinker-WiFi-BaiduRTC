@@ -80,6 +80,30 @@ bool axk_client_is_music_pending(void);
  */
 bool axk_client_is_music_announced(void);
 
+/** @brief 云端音乐会话是否仍存在（含本地段、预告与暂停态）。 */
+bool axk_client_is_music_session_active(void);
+
+/** @brief 查询是否因唤醒词打断而暂停音乐（需用户主动继续）。 */
+bool axk_client_is_music_paused_for_chat(void);
+
+/** @brief 查询是否由用户主动暂停音乐。 */
+bool axk_client_is_music_user_paused(void);
+
+/** @brief 设置“唤醒词打断暂停”标记。 */
+void axk_client_set_music_paused_for_chat(bool paused);
+
+/** @brief 设置“用户主动暂停”标记。 */
+void axk_client_set_music_user_paused(bool paused);
+
+/** @brief 本地已请求继续播放：清暂停标记并放开续推帧门控。 */
+void axk_client_music_resume_local(void);
+
+/** @brief 明确结束云端音乐会话（退出/停止/断连/新会话）。 */
+void axk_client_music_clear_session(void);
+
+/** @brief 会话循环周期调用：END 确认窗口超时后结束音乐会话。 */
+void axk_client_music_poll(void);
+
 /**
  * @brief 连接百度 RTC 服务器。
  *        构建 URL、发起 WebSocket 连接、等待 License 校验并进入 READY 状态。

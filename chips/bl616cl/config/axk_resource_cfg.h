@@ -21,6 +21,16 @@
 
 /* 本芯片与 core 默认值不同的项在此登记。 */
 
+/* 下行 PCM 环扩到 80 块（800ms）；音乐起播预缓冲 450ms，TTS 起播 150ms。
+ * TTS 预缓冲从默认 250ms 降到 150ms，用于降低闲聊首声时延（A/B 单变量）。 */
+#define AXK_RING_BUF_SIZE           80
+#define AXK_MUSIC_PREBUF_START      45
+#define AXK_PREBUF_START            15
+
+/* 本地系统语音使用 10 kbps 变长帧存储（[1 字节帧长][Opus 包]），
+ * 去掉固定 40 字节槽的尾部补零。 */
+#define AXK_VOIC_PACKED             1
+
 /* 语音协议读取任务栈：最深用法约 1.3 KB（覆盖启动握手、对话、音乐与打断
  * 路径），默认值 16 KB 余量过大，收窄至 8 KB——仍约为峰值的 6 倍。 */
 #define AXK_TASK_VOICE_READ_STACK   2048

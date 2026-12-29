@@ -30,7 +30,9 @@ extern uint8_t g_axk_sys_voic_playing;
  */
 void set_sys_voic_index(int index);
 
-/** 系统语音提示条目：一段 Opus 帧数据及其字节长度。 */
+/** 系统语音提示条目：一段 Opus 帧数据及其字节长度。
+ *  @note data 布局由 AXK_VOIC_PACKED 决定：0=固定 40 字节槽；
+ *        1=变长帧（每帧 1 字节长度 + Opus 包，顺序排列）。 */
 typedef struct {
     const uint8_t *data;   /**< Opus 帧数据指针 */
     uint32_t      len;     /**< 数据字节长度 */
@@ -53,9 +55,32 @@ void axk_audio_set_voic_table(const axk_voic_entry_t *table, int count);
  *
  * @param[in]  index  语音提示索引（1 起）。
  * @return     1=可播放，0=越界或空槽。
- * @note       9~19 在百度产品线为空槽；play-tone 等调试命令应先查询。
+ * @note       9~19 中除对话状态提示音外为空槽；play-tone 等调试命令应先查询。
  */
 int axk_audio_is_voic_available(int index);
+
+/** 对话状态提示音在系统语音表中的固定索引。
+ *  三个索引均为纯音资源，不改变 ASR 使能；表项由芯片配置注入。 */
+#define AXK_VOIC_IDX_UI_FORWARD   11  /**< 正向提示：收到用户语音，开始等待回答 */
+#define AXK_VOIC_IDX_UI_REVERSE   12  /**< 反向提示：回答播完，回到听音 */
+#define AXK_VOIC_IDX_UI_TIMEOUT   13  /**< 超时提示：等待回答过久 */
+
+/** 对话状态提示音类型。 */
+typedef enum {
+    AXK_AUDIO_UI_CUE_FORWARD = 0,  /**< 正向提示：收到，开始等待 */
+    AXK_AUDIO_UI_CUE_REVERSE,      /**< 反向提示：说完，回到听音 */
+    AXK_AUDIO_UI_CUE_TIMEOUT,      /**< 超时提示：等待回答过久 */
+} axk_audio_ui_cue_t;
+
+/**
+ * @brief 尝试非阻塞地播报一段对话状态提示音。
+ *
+ * @param[in]  cue  提示音类型。
+ * @return     1=已排入播放；0=当前不宜播放（音频忙/OTA/音色切换/表项缺失）。
+ * @note       只排入播报任务，不等待、不阻塞调用上下文；与系统提示音和云端
+ *             回答共用音频通道，任何提示音或异步请求排队时直接丢弃本次。
+ */
+int axk_audio_try_play_ui_cue(axk_audio_ui_cue_t cue);
 
 /** @brief 激活提示音触发事件（非阻塞，仅置状态）。 */
 typedef enum {
@@ -133,6 +158,23 @@ void axk_audio_stop_sys_voic(void);
  */
 bool axk_audio_is_playing(void);
 
+/** @brief 系统提示音是否已进入实际播放循环（区别于仅排队未开始）。
+ *
+ *  @return true 表示播放任务已取到当前条目并开始出声。
+ *  @note   音色切换需要确保旧角色提示音已按旧语音表取到数据，再切换语音表。
+ */
+bool axk_audio_is_voic_started(void);
+
+/** @brief 暂停/恢复自动联网提示（音色切换专有流程使用）。
+ *
+ *  @param[in]  suspend  非 0 暂停，0 恢复。
+ *  @note       暂停期间忽略连接/激活类事件并清掉已排队的 4/28/29 等自动提示，
+ *              异步请求（axk_audio_request_voic）同时丢弃；由调用方自行播放切换
+ *              提示，直接调用 axk_audio_set_sys_voic_index() 不受影响。对话状态
+ *              事件仍会记录，恢复后生效。
+ */
+void axk_audio_prompt_suspend(uint8_t suspend);
+
 /** @brief 异步请求播放一条系统语音（不等待、不阻塞调用上下文）。
  *
  *  @param[in]  index  语音提示索引（1 起，与注入的语音表一一对应）。
@@ -140,15 +182,6 @@ bool axk_audio_is_playing(void);
  *          同一时刻只保留最后一条请求。
  */
 void axk_audio_request_voic(uint8_t index);
-
-/** @brief 请求应用语音器件音量（异步，在音频空闲时执行）。
- *
- *  @param[in]  level  语音器件音量等级（AXK_VB6824_VOL_MIN..MAX）。
- *  @note   音量命令先更新主音量；若当前有系统提示音或云端 TTS 在播，
- *          暂存本请求，等当前音频结束后、下一次回复开始前应用，避免
- *          切换 PA 造成播报卡顿。回复本身使用新音量。
- */
-void axk_audio_request_volume(uint8_t level);
 
 /** @brief 系统语音是否正在播放或存在待播请求。
  *

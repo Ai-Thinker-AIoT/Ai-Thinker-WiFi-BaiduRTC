@@ -256,7 +256,7 @@ company:Ai-Thinker|B&T
 ble_mac:001122334456
 wifi_mac:001122334455
 sdk_version:v2.3.41
-firmware_version:1.3
+firmware_version:1.4
 compile_time:Dec  9 2026 17:53:14
 ready
 ################################################

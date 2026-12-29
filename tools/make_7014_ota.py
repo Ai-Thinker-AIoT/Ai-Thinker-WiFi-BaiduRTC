@@ -12,7 +12,7 @@ build，仍按版本比较。version 与 build 合计不超过 15 字符，以�
 主机 uart_ota_task 按头长跳过包头，从 media 读取载荷；模组用 CRC16-CCITT
 校验载荷。CRC 初值默认 0x0000，实机返回 0x88 时改用 0xFFFF 重新生成。
 
-包按版本入库：chips/bl616cl/7014_update/7014_ota_<version>.bin，
+包按版本入库：chips/bl616cl/7014_update/7014_<version>.bin，
 版本清单在 chips/bl616cl/7014_update/version.txt。
 
 用法：
@@ -46,7 +46,7 @@ def crc16_ccitt(data, init=0x0000):
 
 
 def default_output(version):
-    return f"chips/bl616cl/7014_update/7014_ota_{version}.bin"
+    return f"chips/bl616cl/7014_update/7014_{version}.bin"
 
 
 def split_version(header_version):
@@ -108,7 +108,7 @@ def main():
     parser.add_argument("--payload", default=None,
                         help="原始 db_update_data.bin；生成/对比时必填")
     parser.add_argument("--output", default=None,
-                        help="包路径；默认按版本生成 7014_ota_<version>.bin")
+                        help="包路径；默认按版本生成 7014_<version>.bin")
     parser.add_argument("--version", default=None,
                         help="包基础版本；生成/对比时必填，校验包时用于与头比对")
     parser.add_argument("--build-id", default=None,

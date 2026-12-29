@@ -11,7 +11,7 @@
 
 **面向安信可 AI-WB2系列 与 AI-M64系列 模组的百度 RTC 语音固件**
 
-[![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE) [![Release](https://img.shields.io/badge/release-v1.3-blue?style=for-the-badge)](https://github.com/Ai-Thinker-AIoT/Ai-Thinker-BaiduRTC/releases) [![Docs](https://img.shields.io/badge/docs-development--setup-informational?style=for-the-badge)](docs/development-setup.zh.md)
+[![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE) [![Release](https://img.shields.io/badge/release-v1.4-blue?style=for-the-badge)](https://github.com/Ai-Thinker-AIoT/Ai-Thinker-BaiduRTC/releases) [![Docs](https://img.shields.io/badge/docs-development--setup-informational?style=for-the-badge)](docs/development-setup.zh.md)
 
 [快速开始](#快速开始) · [架构](#架构) · [支持模组](#支持模组) · [开发文档](docs/development-setup.zh.md) · [贡献指南](CONTRIBUTING.md) · [English](README.md)
 
@@ -19,17 +19,17 @@
 
 ---
 
-Ai-Thinker-BaiduRTC 是运行在安信可 Wi-Fi 模组上的百度 RTC 语音固件，支持唤醒、云端对话、离线命令、配网和 OTA，覆盖 AI-WB2 与 AI-M64 两个模组系列。
+Ai-Thinker-BaiduRTC 是运行在安信可 Wi-Fi 模组上的百度 RTC 语音固件，提供语音唤醒、云端对话、离线命令与设备控制能力，覆盖 AI-WB2 与 AI-M64 两个模组系列。
 
 
 ## 功能
 
-- 唤醒词、云端 ASR、百度 RTC 对话和 TTS 播放
-- 离线语音命令、设备动作和 MCP 下发
-- AI-WB2 支持 BLE 配网 ；AI-M64 使用网页配网
-- 联网 OTA、语音模组 OTA、恢复出厂
-- 两个模组系列共用一套应用与核心代码
-- 架构自检、主机单元测试和公开注释扫描
+- 百度 RTC 实时语音对话：语音唤醒、云端 ASR 与 TTS 播放
+- 离线语音命令与设备控制
+- UART-MCP 灵活集成：模组可作为主控直接控制设备，也可作为离线/在线语音控制核心，由现有 MCU 执行动作，减少二次开发并加速项目接入与验证
+- 对话状态提示音：正向、反向与超时提示
+- AI-M64 支持多套音色切换，本地提示音与云端回复音色同步
+- 支持 AI-WB2 与 AI-M64 两个模组系列
 
 ## 支持模组
 
@@ -45,13 +45,13 @@ Ai-Thinker-BaiduRTC 是运行在安信可 Wi-Fi 模组上的百度 RTC 语音固
 ```text
 ┌─────────────────────────────────────────────────────┐
 │ app/ modules/ features/                             │
-│ 业务编排、MCP/AT、可选功能                           │
+│ 业务编排、协议模块、可选功能                         │
 ├─────────────────────────────────────────────────────┤
 │ core/                                               │
-│ RTC 协议、音频管道、PAL 契约、WebSocket 客户端       │
+│ RTC 协议、音频处理、PAL 接口、WebSocket 客户端       │
 ├─────────────────────────────────────────────────────┤
 │ chips/<target>/ + core/port/<target>/               │
-│ 板级支持、HAL、参考配置、构建胶水                     │
+│ 板级支持、HAL、参考配置、构建脚本                     │
 ├─────────────────────────────────────────────────────┤
 │ lib/                                                │
 │ 完整固件构建所需的库                                 │
@@ -114,7 +114,7 @@ make CHIP=bl602 flash p=/dev/ttyACM0
 | `lib/` | 完整固件构建所需的库 |
 | `docs/` | 开发环境文档 |
 | `tests/` | 主机端测试 |
-| `tools/` | 架构自检、OTA 打包、注释扫描等工具 |
+| `tools/` | 构建、打包与开发辅助工具 |
 
 ## 文档
 

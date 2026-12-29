@@ -284,6 +284,8 @@ static void ota_led_blink_task(void *param)
     bool was_running = false;
 
     (void)param;
+    /* 启动先熄灭，覆盖复位/恢复出厂遗留的高电平；之后仅 OTA 期间闪烁。 */
+    axk_pal_gpio_set(AXK_HW_PIN_LED_STATUS, 0);
     /* OTA 期间（含语音模组串口升级与联网升级）状态灯闪烁；非 OTA 期间
      * 不再周期性写 0，否则会把“打开灯光”刚点亮的常亮状态在 100 ms 内熄灭，
      * 表现为灯只闪一下。OTA 结束只关一次，随后把引脚交还给灯光命令。 */
@@ -335,6 +337,7 @@ void axk_ota_led_task_create(void)
         return;
     }
     (void)axk_pal_gpio_init(AXK_HW_PIN_LED_STATUS, AXK_GPIO_DIR_OUTPUT);
+    axk_pal_gpio_set(AXK_HW_PIN_LED_STATUS, 0);
     xTaskCreate(ota_led_blink_task, (char *)"ota_led", 256, NULL, 14,
                 &s_ota_led_task);
 }

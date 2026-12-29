@@ -32,6 +32,9 @@
 #define config_led_key   "g_axk_config_led"
 #define ai_volume_key    "ai_volume"
 
+/* 音色角色：0=湾湾女孩，1=小猪佩奇，2=活力小男孩 */
+#define voic_role_key    "voic_role"
+
 /* 产测状态：主机重启时据此把仍停留在测试模式的语音器件拉出产测 */
 #define factory_active_key "factory_active"
 

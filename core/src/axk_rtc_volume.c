@@ -67,18 +67,12 @@ void axk_volume_set(axk_pct_volume_t pct)
     }
     s_axk_volume_pct = p;
 
-    /* 主音量已更新；若当前有系统提示音或云端 TTS 在播，暂存硬件音量，
-     * 等当前音频结束、下一句回复开始前应用，避免切换 PA 造成播报卡顿。 */
-    if (axk_audio_is_busy() || axk_client_is_tts_active()) {
-        printf("[VOL] deferred pct=%d vb=%d\r\n", p, vb_vol.level);
-        axk_audio_request_volume(vb_vol.level);
-    } else {
-        /* 通过 UART 下发音量命令，始终立即生效 */
-        printf("[VOL] set pct=%d vb=%d ts=%lu\r\n",
-               p, vb_vol.level, (unsigned long)axk_task_get_tick_ms());
-        axk_pal_audio_set_volume(vb_vol);
-        printf("[VOL] hw-done\r\n");
-    }
+    /* 任何播放场景（云端音乐、云端语音、系统提示音、UI 提示音）都立即下发；
+     * 7014 音量是独立命令帧，与 PCM 帧共用串口整帧互斥，不会打断当前播报。 */
+    printf("[VOL] set pct=%d vb=%d ts=%lu\r\n",
+           p, vb_vol.level, (unsigned long)axk_task_get_tick_ms());
+    axk_pal_audio_set_volume(vb_vol);
+    printf("[VOL] hw-done\r\n");
 }
 
 // 从 flash 获取当前音量百分比。

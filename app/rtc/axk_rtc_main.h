@@ -10,6 +10,8 @@
 #include <stddef.h>   /* size_t */
 #include <stdint.h>   /* uint32_t */
 
+#include "axk_config.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -216,6 +218,27 @@ int  axk_rtc_get_instance(char *id_out, size_t id_size,
  *  @see        axk_rtc_set_instance
  */
 bool axk_rtc_is_params_failed(void);
+
+#if AXK_VOIC_PACKED
+/** @brief 切换本地音色编号并同步在线音色。
+ *
+ *  @param[in]  role  本地音色编号（0 起，见 axk_chip.h）
+ *  @return     返回操作状态。
+ *  @retval     0    设置成功并触发重连。
+ *  @retval     -1   编号非法或持久化失败。
+ *  @note       切换本地语音表、写入 EasyFlash，并断开当前连接按新音色重连；
+ *              不重启芯片。
+ *  @see        axk_rtc_voice_role_get
+ */
+int axk_rtc_voice_role_set(int role);
+
+/** @brief 查询当前本地音色编号。
+ *
+ *  @return     当前音色编号（0 起）。
+ *  @see        axk_rtc_voice_role_set
+ */
+int axk_rtc_voice_role_get(void);
+#endif
 
 /* 加密存储接口 */
 /** @brief 加密保存数据到 EasyFlash。
